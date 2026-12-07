@@ -7,7 +7,13 @@ import path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { PPlusBuild } from "./pplus_builds";
-import { compareVersions, otherProjectPlusBuild, PPLUS_BUILDS, readInfoVersion } from "./pplus_builds";
+import {
+  compareVersions,
+  otherProjectPlusBuild,
+  PPLUS_BUILDS,
+  projectPlusCardCodes,
+  readInfoVersion,
+} from "./pplus_builds";
 import { launcherDolPath, PPLUS_LAUNCHER_DOL_ENTRIES, PPLUS_RELEASE, setAsideProjectPlusCard } from "./pplus_release";
 
 const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");
@@ -78,12 +84,50 @@ describe("otherProjectPlusBuild", () => {
     expect(await otherProjectPlusBuild(sd, "v3.2.1", BUILDS)).toBeNull();
   });
 
+  it("judges a build without netplay codes (made for the Wii) by its info.xml version", async () => {
+    await card(sd, { "/Project+/RSBE01.GCT": Buffer.from("a build's codes"), "/Project+/info.xml": info("3.2") });
+    expect(await otherProjectPlusBuild(sd, "v3.2.1", BUILDS)).toBeNull();
+    await card(sd, { "/Project+/RSBE01.GCT": Buffer.from("a build's codes"), "/Project+/info.xml": info("3.1") });
+    expect(await otherProjectPlusBuild(sd, "v3.2.1", BUILDS)).toBe("v3.1");
+    await card(sd, { "/Project+/RSBE01.GCT": Buffer.from("a build's codes") });
+    expect(await otherProjectPlusBuild(sd, "v3.2.1", BUILDS)).toBeNull();
+  });
+
   it("leaves unreadable cards and unknown launcher releases to the other checks", async () => {
     expect(await otherProjectPlusBuild(path.join(dir, "missing.raw"), "v3.2.1", BUILDS)).toBeNull();
     await fs.promises.writeFile(sd, "not a card");
     expect(await otherProjectPlusBuild(sd, "v3.2.1", BUILDS)).toBeNull();
     await card(sd, { "/Project+/NETPLAY.GCT": CODES.old });
     expect(await otherProjectPlusBuild(sd, "v9.9.9", BUILDS)).toBeNull();
+  });
+});
+
+describe("projectPlusCardCodes", () => {
+  let dir: string;
+  let sd: string;
+
+  beforeEach(async () => {
+    dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pplus-codes-"));
+    sd = path.join(dir, "sd.raw");
+  });
+
+  afterEach(async () => {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  });
+
+  it("names the launcher file that boots the card", async () => {
+    await card(sd, { "/Project+/NETPLAY.GCT": CODES.ours, "/Project+/RSBE01.GCT": Buffer.from("offline") });
+    expect(await projectPlusCardCodes(sd)).toBe("netplay");
+    await card(sd, { "/Project+/RSBE01.GCT": Buffer.from("offline"), "/Project+/info.xml": info("3.2") });
+    expect(await projectPlusCardCodes(sd)).toBe("offline");
+  });
+
+  it("tells a card with neither codeset from one it cannot read", async () => {
+    await card(sd, { "/Project+/info.xml": info("3.2"), "/Project+/NETPLAY.GCT": Buffer.alloc(0) });
+    expect(await projectPlusCardCodes(sd)).toBe("none");
+    await fs.promises.writeFile(sd, "not a card");
+    expect(await projectPlusCardCodes(sd)).toBeNull();
+    expect(await projectPlusCardCodes(path.join(dir, "missing.raw"))).toBeNull();
   });
 });
 

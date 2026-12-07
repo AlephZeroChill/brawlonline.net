@@ -54,6 +54,10 @@ ASL_VALUE = {"L": 0x40, "R": 0x20, "Z": 0x10}
 ASL_LOADED = 0x8053EFBA
 
 
+# Tests of two builds of the game in one match (test_custom_builds.py) set this: the players'
+# costumes are then each machine's own (a costume one card has no file for shows as another).
+OWN_SKINS = False
+
 def secret_asl(held: str, index: int) -> int:
     """The asl byte of a pick from P+'s secret stage list (game-code ppom.h ASL_SECRET): 0x80, 0x40
     for an L list, the entry's index."""
@@ -222,12 +226,22 @@ def play_game(players: Sequence[Any], game: int, timeout: float = 900,
     # The alternate stage: SESSION's ASL buttons and the stage-file entry P+ loaded, on both.
     rep["asl"] = [session(p.c)["asl"] for p in (host, join)]
     rep["asl_loaded"] = [int.from_bytes(p.c.read_mem(ASL_LOADED, 2), "big") for p in (host, join)]
-    assert setups[0] == setups[1], ("the two games set up different matches", setups)
-    assert rep["setup_hash"][0] == rep["setup_hash"][1], rep
+    if OWN_SKINS:
+        # Two cards with other costumes: each machine shows a player in a costume of its own card,
+        # so the costumes (and with them the setup hashes) are each machine's own.
+        import dataclasses
+        plain = [dataclasses.replace(m, players=[dataclasses.replace(pl, color=0, color_no=0) for pl in m.players])
+                 for m in setups]
+        assert plain[0] == plain[1], ("the two games set up different matches", setups)
+    else:
+        assert setups[0] == setups[1], ("the two games set up different matches", setups)
+        assert rep["setup_hash"][0] == rep["setup_hash"][1], rep
     assert len({s["match_index"] for s in st}) == 1, rep
     want = expected_shades(setups[0])
     rep["shades"] = [B.read_shades(p.c.read_mem) for p in (host, join)]
-    for got in rep["shades"]:
+    for own, got in zip(setups, rep["shades"]):
+        if OWN_SKINS:
+            want = expected_shades(own)
         assert got["init"][:len(want)] == want, ("colour clash shades", want, rep["shades"])
         for port, shade in enumerate(want):
             if port in got["sub"]:

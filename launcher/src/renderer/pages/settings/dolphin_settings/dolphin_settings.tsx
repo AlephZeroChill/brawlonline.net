@@ -18,6 +18,7 @@ import { SettingItem } from "../setting_item_section";
 import { DolphinSettingsMessages as Messages } from "./dolphin_settings.messages";
 import { MainFolder } from "./main_folder";
 import { PLAYBACK_DOLPHIN_SETTINGS_PATH } from "./paths";
+import { ProjectPlusBuilds } from "./project_plus_builds";
 
 enum ResetType {
   SOFT,
@@ -102,6 +103,7 @@ export const DolphinSettings = ({ dolphinType }: { dolphinType: DolphinLaunchTyp
       <Typography variant="caption">{Messages.version(versionString)}</Typography>
 
       {dolphinType === DolphinLaunchType.NETPLAY && <MainFolder />}
+      {dolphinType === DolphinLaunchType.NETPLAY && <ProjectPlusBuilds />}
       <SettingItem
         name={Messages.dolphinExecutable(dolphinTypeName)}
         description={Messages.dolphinExecutableDescription()}

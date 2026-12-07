@@ -59,7 +59,8 @@ export type PPlusRelease = {
  * user/Wii/sd.raw changed, add a card update for it (pplus_card_update.ts), or installed users
  * keep the old game files.
  * Make pplus_build_fingerprints.json again too (pplus_builds_cli.ts): Play refuses a card whose
- * release it does not know as this one.
+ * release it does not know as this one. And pplus_online_reference.json (online_card_cli.ts), what
+ * the release's card loads for every stage: custom builds are converted to it (online_card.ts).
  */
 export const PPLUS_RELEASE: PPlusRelease = {
   version: "v3.2.1",

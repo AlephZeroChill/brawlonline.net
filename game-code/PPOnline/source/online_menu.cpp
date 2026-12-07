@@ -957,7 +957,11 @@ namespace OnlineMenu {
     // lines are found by that layout (all 85 value lines of P+ v3.2's menu, checked against a
     // dump; docs/game-code.md §6); their values are saved on the way in and put back when the
     // menus load, as the set rule.
-    static const u32 CODE_MENU = 0x804E0000, CODE_MENU_SIZE = 0x2520;
+    // The lines are walked page by page (codeMenuStep), not by P+'s own 0x2520 bytes: another
+    // build's menu is longer (a tournament build's flight-mode lines sit past them) and its last
+    // lines would be neither reset online nor put back. On P+ the walk gives the same lines in
+    // the same order. CODE_MENU_SIZE only bounds the walk.
+    static const u32 CODE_MENU = 0x804E0000, CODE_MENU_SIZE = 0x8000;
     static const int CODE_MENU_LINES = 96;   // P+ v3.2 has 85; the Syringe heap has no room for more
     static u32 s_codeMenuSaved[CODE_MENU_LINES];
     static int s_codeMenuSavedCount = -1;
@@ -966,6 +970,26 @@ namespace OnlineMenu {
     // match, found live), so the online values come from this copy.
     static u32 s_codeMenuDefault[CODE_MENU_LINES];
     static int s_codeMenuDefaults = 0;
+
+    // The menu's next item after `p` (0: its first): the header's +4 points at the main page,
+    // the pages follow one another, a page is a 0x14-byte header (its +0 a zero halfword) and
+    // then its items, each as long as its +0 says. 0 at what is neither.
+    static u32 codeMenuStep(u32 p)
+    {
+        const u32 end = CODE_MENU + CODE_MENU_SIZE;
+        if (p == 0) {
+            p = *(u32*)(CODE_MENU + 4);
+            if (p < CODE_MENU + 0x20 || p >= end || (p & 3)) return 0;
+        } else {
+            p += *(u16*)p;
+        }
+        if (p + 0x20 > end) return 0;
+        if (*(u16*)p == 0) p += 0x14;
+        if (p + 0x20 > end) return 0;
+        u32 size = *(u16*)p;
+        if (size < 8 || (size & 3) || ((u8*)p)[2] > 8 || p + size > end) return 0;
+        return p;
+    }
 
     static bool codeMenuLine(u32 p)
     {
@@ -989,7 +1013,7 @@ namespace OnlineMenu {
     static int codeMenuLines(int mode)
     {
         int n = 0;
-        for (u32 p = CODE_MENU; p + 0x20 <= CODE_MENU + CODE_MENU_SIZE && n < CODE_MENU_LINES; p += 4) {
+        for (u32 p = codeMenuStep(0); p && n < CODE_MENU_LINES; p = codeMenuStep(p)) {
             if (!codeMenuLine(p)) continue;
             u32* value = (u32*)(p + 8);
             if (mode == 0) s_codeMenuSaved[n] = *value;
@@ -1022,7 +1046,7 @@ namespace OnlineMenu {
     static void codeMenuSelect(const char* name, u32 value)
     {
         u32 len = strlen(name);
-        for (u32 p = CODE_MENU; p + 0x20 <= CODE_MENU + CODE_MENU_SIZE; p += 4) {
+        for (u32 p = codeMenuStep(0); p; p = codeMenuStep(p)) {
             if (!codeMenuLine(p) || ((u8*)p)[2] != 0) continue;
             if (strncmp((const char*)p + ((u8*)p)[6], name, len) != 0) continue;
             *(u32*)(p + 8) = value;
@@ -1139,9 +1163,22 @@ namespace OnlineMenu {
         for (int i = 0; i < 4; i++) setSlotColour(i, colour[i]);
     }
 
+    // The activation line by what it is, for a build that renamed it (a tournament build's is
+    // "Code Menu:" with ON / OFF (Debug) / OFF): the first selection line whose text starts with
+    // "Code Menu", set to its last option (+0x14), which is OFF on P+'s (2) and on that build's.
+    static void codeMenuActivationOff()
+    {
+        for (u32 p = codeMenuStep(0); p; p = codeMenuStep(p)) {
+            if (!codeMenuLine(p) || ((u8*)p)[2] != 0) continue;
+            if (strncmp((const char*)p + ((u8*)p)[6], "Code Menu", 9) != 0) continue;
+            *(u32*)(p + 8) = *(u32*)(p + 0x14);
+            return;
+        }
+    }
+
     static void codeMenuOff()
     {
-        codeMenuSelect("Code Menu Activation", 2);
+        codeMenuActivationOff();
         codeMenuSelect("Autosave Replays", 0);
     }
 

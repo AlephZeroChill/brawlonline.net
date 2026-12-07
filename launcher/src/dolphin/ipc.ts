@@ -14,6 +14,8 @@ import type {
   PlayKey,
   PPlusPrepareResult,
   PPlusVersionInfo,
+  ProjectPlusBuildAddResult,
+  ProjectPlusBuildsState,
   RenderJobInfo,
   RenderRequest,
   RenderResult,
@@ -140,6 +142,42 @@ export const ipc_preparePPlusRelease = makeEndpoint.main(
 export const ipc_removePPlusRelease = makeEndpoint.main(
   "removePPlusRelease",
   <{ release: string }>_,
+  <SuccessPayload>_,
+);
+
+export const ipc_getProjectPlusBuilds = makeEndpoint.main(
+  "getProjectPlusBuilds",
+  <EmptyPayload>_,
+  <ProjectPlusBuildsState>_,
+);
+
+export const ipc_addProjectPlusBuild = makeEndpoint.main(
+  "addProjectPlusBuild",
+  <{ source: string }>_,
+  <ProjectPlusBuildAddResult>_,
+);
+
+export const ipc_cancelProjectPlusBuildImport = makeEndpoint.main(
+  "cancelProjectPlusBuildImport",
+  <EmptyPayload>_,
+  <SuccessPayload>_,
+);
+
+export const ipc_renameProjectPlusBuild = makeEndpoint.main(
+  "renameProjectPlusBuild",
+  <{ id: string; name: string }>_,
+  <SuccessPayload>_,
+);
+
+export const ipc_removeProjectPlusBuild = makeEndpoint.main(
+  "removeProjectPlusBuild",
+  <{ id: string }>_,
+  <SuccessPayload>_,
+);
+
+export const ipc_setActiveProjectPlusBuild = makeEndpoint.main(
+  "setActiveProjectPlusBuild",
+  <{ id: string | null }>_,
   <SuccessPayload>_,
 );
 

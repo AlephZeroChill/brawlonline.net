@@ -277,6 +277,42 @@ export type PPlusPrepareProgressEvent = {
   total: number;
 };
 
+/** A custom build of Project+ as Settings lists it (install/custom_builds.ts). */
+export type ProjectPlusBuildInfo = {
+  id: string;
+  name: string;
+  /** Its SD card image's size in bytes. */
+  size: number;
+  sourceKind: "folder" | "zip" | "image";
+  /** The launcher file that boots it: a build without netplay codes starts through P+'s Offline Launcher. */
+  bootsThrough: "netplay" | "offline";
+  /** Its info.xml says an older Project+ than the launcher's ("v3.1"), which Play refuses; null: not older. */
+  olderRelease: string | null;
+};
+
+export type ProjectPlusBuildsState = {
+  /** The launcher's own Project+ release ("v3.2.1"). */
+  release: string;
+  /** The size of its card, or null before it is downloaded. */
+  ownSize: number | null;
+  /** The custom build Play starts, or null for the launcher's own. */
+  active: string | null;
+  builds: ProjectPlusBuildInfo[];
+};
+
+/** `code`: install/custom_builds.ts CustomBuildErrorCode, "disk-space" or "error". */
+export type ProjectPlusBuildAddResult =
+  | { ok: true; build: ProjectPlusBuildInfo }
+  | { ok: false; code: string; message: string };
+
+export type ProjectPlusBuildImportProgressEvent = {
+  type: DolphinEventType.PPLUS_BUILD_IMPORT_PROGRESS;
+  /** `scan`: the source is looked at (no total); `write`: bytes written to the build's SD card. */
+  phase: "scan" | "write";
+  current: number;
+  total: number;
+};
+
 export type ReplayQueueItem = {
   path: string;
   /** Ours, `mirror`: the rest of this live game won't come (its upload stopped): what's in the file is all of it. */
@@ -317,6 +353,8 @@ export const enum DolphinEventType {
   PLAYBACK_STATUS = "PLAYBACK_STATUS",
   /** An older Project+ release is downloaded or its card made (preparePPlusRelease). */
   PPLUS_PREPARE_PROGRESS = "PPLUS_PREPARE_PROGRESS",
+  /** A custom build is being imported (addProjectPlusBuild). */
+  PPLUS_BUILD_IMPORT_PROGRESS = "PPLUS_BUILD_IMPORT_PROGRESS",
   /** A render job was queued, moved on, finished or failed (render_queue.ts). */
   RENDER_PROGRESS = "RENDER_PROGRESS",
 }
@@ -425,6 +463,7 @@ export type DolphinEventMap = {
   [DolphinEventType.ERROR]: DolphinNetworkErrorEvent | DolphinRosettaRequiredEvent;
   [DolphinEventType.PLAYBACK_STATUS]: DolphinPlaybackStatusEvent;
   [DolphinEventType.PPLUS_PREPARE_PROGRESS]: PPlusPrepareProgressEvent;
+  [DolphinEventType.PPLUS_BUILD_IMPORT_PROGRESS]: ProjectPlusBuildImportProgressEvent;
   [DolphinEventType.RENDER_PROGRESS]: DolphinRenderProgressEvent;
 };
 
@@ -512,6 +551,19 @@ export interface DolphinService {
    */
   preparePPlusRelease(release: string, importFrom?: string): Promise<PPlusPrepareResult>;
   removePPlusRelease(release: string): Promise<void>;
+  /** Settings > Dolphin > Project+ build: the launcher's own release, the custom builds, which one Play starts. */
+  getProjectPlusBuilds(): Promise<ProjectPlusBuildsState>;
+  /**
+   * Imports a custom build from a folder, a zip or an SD card image (only read). Progress:
+   * PPLUS_BUILD_IMPORT_PROGRESS events; cancelProjectPlusBuildImport stops it (`code` "cancelled").
+   */
+  addProjectPlusBuild(source: string): Promise<ProjectPlusBuildAddResult>;
+  cancelProjectPlusBuildImport(): Promise<void>;
+  renameProjectPlusBuild(id: string, name: string): Promise<void>;
+  /** Refused (rejects) while a game or a replay is open, as setActiveProjectPlusBuild is. */
+  removeProjectPlusBuild(id: string): Promise<void>;
+  /** `id` null: the launcher's own Project+. */
+  setActiveProjectPlusBuild(id: string | null): Promise<void>;
   /**
    * `bootGame`: boot P+ even when the Play button is set to open Dolphin only. Not started when the
    * SD card is on another Project+ release (`wrongPPlusBuild`): replaceProjectPlusCard first.

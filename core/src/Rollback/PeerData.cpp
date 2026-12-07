@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
 
 #include <fmt/format.h>
 
@@ -641,6 +642,110 @@ std::optional<size_t> SetupKeyCodeMenuAt(const std::vector<u8>& key)
   if (key.size() < o)
     return std::nullopt;
   return o;
+}
+
+std::vector<u8> SetupKeyWithoutCostumes(std::vector<u8> key)
+{
+  constexpr size_t INIT = 0x20, INIT_TEAMS = 0x0B, COSTUME = 3;
+  if (key.size() < INIT)
+    return key;
+  const size_t player = key[INIT_TEAMS] != 0 ? 5 : 4;
+  if (key.size() < INIT + MAX_PORTS * player)
+    return key;
+  for (size_t p = 0; p < MAX_PORTS; ++p)
+    key[INIT + p * player + COSTUME] = 0;
+  return key;
+}
+
+std::vector<std::string> SetupBuildDiff(const std::vector<u8>& mine, const std::vector<u8>& mine_menu,
+                                        const std::vector<u8>& theirs,
+                                        const std::vector<u8>& theirs_menu, size_t max_lines)
+{
+  constexpr size_t MENU_LINE = 8, VALUE = 4;
+  std::vector<std::string> out;
+  size_t more = 0;
+  const auto add = [&](std::string line) {
+    if (out.size() < max_lines)
+      out.push_back(std::move(line));
+    else
+      ++more;
+  };
+  const auto done = [&] {
+    if (more)
+      out.push_back(fmt::format("and {} more", more));
+    return out;
+  };
+  const auto word = [](const std::vector<u8>& v, size_t o) {
+    return u32(v[o]) << 24 | u32(v[o + 1]) << 16 | u32(v[o + 2]) << 8 | v[o + 3];
+  };
+  const auto a = SetupKeyCodeMenuAt(mine), b = SetupKeyCodeMenuAt(theirs);
+  const size_t na = mine_menu.size() / MENU_LINE, nb = theirs_menu.size() / MENU_LINE;
+  if (!a || !b || mine_menu.size() % MENU_LINE || theirs_menu.size() % MENU_LINE ||
+      mine.size() < *a + na * VALUE || theirs.size() < *b + nb * VALUE)
+  {
+    add("a setup key or its Code Menu lines are cut short");
+    return done();
+  }
+  // Before the Code Menu's values: the fields of one layout, named as between two machines of
+  // one build.
+  if (*a != *b || !std::equal(mine.begin(), mine.begin() + *a, theirs.begin()))
+  {
+    const std::vector<u8> head_mine(mine.begin(), mine.begin() + *a);
+    const std::vector<u8> head_theirs(theirs.begin(), theirs.begin() + *b);
+    return SetupKeyDiff(head_mine, head_theirs, max_lines);
+  }
+  // After them.
+  if (!std::equal(mine.begin() + *a + na * VALUE, mine.end(), theirs.begin() + *b + nb * VALUE,
+                  theirs.end()))
+  {
+    add("a restart's restore or the special modes");
+  }
+  // The lines, by name: the n-th of a name on one machine is the n-th of it on the other.
+  struct Line
+  {
+    u32 name, nth, value, def;
+    bool operator<(const Line& o) const { return std::tie(name, nth) < std::tie(o.name, o.nth); }
+  };
+  const auto lines = [&](const std::vector<u8>& key, size_t at, const std::vector<u8>& menu) {
+    std::vector<Line> v;
+    for (size_t i = 0; i < menu.size() / MENU_LINE; ++i)
+    {
+      const u32 name = word(menu, i * MENU_LINE);
+      const u32 nth = static_cast<u32>(
+          std::count_if(v.begin(), v.end(), [name](const Line& l) { return l.name == name; }));
+      v.push_back({name, nth, word(key, at + i * VALUE), word(menu, i * MENU_LINE + 4)});
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+  };
+  const std::vector<Line> la = lines(mine, *a, mine_menu), lb = lines(theirs, *b, theirs_menu);
+  size_t i = 0, j = 0;
+  while (i < la.size() || j < lb.size())
+  {
+    if (j == lb.size() || (i < la.size() && la[i] < lb[j]))
+    {
+      if (la[i].value != la[i].def)
+        add(fmt::format("code menu line {:08x} (only ours) {:08x}, its file's {:08x}", la[i].name,
+                        la[i].value, la[i].def));
+      ++i;
+    }
+    else if (i == la.size() || lb[j] < la[i])
+    {
+      if (lb[j].value != lb[j].def)
+        add(fmt::format("code menu line {:08x} (only the peer's) {:08x}, its file's {:08x}",
+                        lb[j].name, lb[j].value, lb[j].def));
+      ++j;
+    }
+    else
+    {
+      if (la[i].value != lb[j].value)
+        add(fmt::format("code menu line {:08x} {:08x}, peer {:08x}", la[i].name, la[i].value,
+                        lb[j].value));
+      ++i;
+      ++j;
+    }
+  }
+  return done();
 }
 
 ReplayCodeMenuLine ClassifyReplayCodeMenuLine(std::string_view text, bool slot_colour)

@@ -39,6 +39,9 @@ export interface SettingsSchema {
   // "Play Project+ with": the netplay Dolphin, or EmissaryRecomp (dolphin/emissary, a native Brawl
   // with Brawl Online's rollback) once it is installed. Other Games always play in Dolphin.
   playProjectPlusWith: "dolphin" | "emissary";
+  // Settings > Dolphin > Project+ build: the custom build Play starts (its id, custom_builds.ts), or
+  // null for the launcher's own Project+.
+  activeProjectPlusBuild: string | null;
   // Settings > Add-ons > EmissaryRecomp: "Update automatically".
   emissaryAutoUpdate: boolean;
   autoUpdateLauncher: boolean;

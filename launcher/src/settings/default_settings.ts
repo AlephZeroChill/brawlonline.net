@@ -44,6 +44,7 @@ export const defaultAppSettings: AppSettings = {
     extraSlpPaths: [],
     launchGameOnPlay: true,
     playProjectPlusWith: "dolphin",
+    activeProjectPlusBuild: null,
     emissaryAutoUpdate: true,
     inputDelay: INPUT_DELAY_NORMAL,
     enableMusic: true,

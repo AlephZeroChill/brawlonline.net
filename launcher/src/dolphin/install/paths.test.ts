@@ -14,6 +14,7 @@ import {
   patchedSdCardFolder,
   PLUGIN_SD_PATH,
   projectPlusStoreFolder,
+  stockCardOverride,
 } from "./paths";
 
 const ctx = (over: Partial<DolphinPathEnv> = {}): DolphinPathEnv => ({
@@ -68,6 +69,12 @@ describe("dolphin paths", () => {
     expect(defaultUserTemplate(ctx())).toBeNull();
     expect(defaultUserTemplate(ctx({ isDevelopment: true }))).toBe(path.resolve("/repo/run/template-user"));
     expect(defaultUserTemplate(ctx({ env: { PPO_DOLPHIN_USER_TEMPLATE: "/t" } }))).toBe("/t");
+  });
+
+  it("takes Project+'s own card for a custom build's conversion from the environment only when set", () => {
+    expect(stockCardOverride(ctx())).toBeNull();
+    expect(stockCardOverride(ctx({ env: { PPO_PPLUS_STOCK_CARD: "  " } }))).toBeNull();
+    expect(stockCardOverride(ctx({ env: { PPO_PPLUS_STOCK_CARD: " /cards/sd.raw " } }))).toBe("/cards/sd.raw");
   });
 
   it("takes the plugin from game-code's build in development and from resources when packaged", () => {

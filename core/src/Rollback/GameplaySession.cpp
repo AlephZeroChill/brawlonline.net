@@ -265,6 +265,9 @@ struct PeerView
   std::vector<u8> setup_key;
   std::optional<u32> setup_start;
   std::optional<u32> setup_cv;
+  // Its Code Menu's value lines (its state's "setup_menu", SetupMenu): what a machine on another
+  // build compares instead of the hash (SetupAgrees). Older builds send none.
+  std::vector<u8> setup_menu;
   SyncBlock sync;
   u32 match_ports = 0;  // the host's match ports at the barrier (with its sync block)
   std::vector<std::vector<std::string>> task_order;
@@ -499,6 +502,8 @@ struct State
   bool go = false;
   u64 setup_hash = 0;
   std::vector<u8> setup_key;  // the bytes of setup_hash (SetupKey), for the replay
+  std::vector<u8> setup_menu;  // our Code Menu's value lines (SetupMenu), with the key
+  std::vector<std::string> setup_menu_names;  // their texts, for the log
   u32 setup_start = 0;        // the start frame setup_hash covers (StartFrame)
   // Start-of-match hotkeys (CountdownSlots): this player's held buttons when it reached the
   // barrier, and every port's countdown buttons (host: fixed once every player's is in; joiner:
@@ -1138,35 +1143,55 @@ constexpr u32 MM_ITEM_SWITCH = 0x30, ITEM_SWITCH_SIZE = 0x10;
 // L-cancelling, the hitstun and shield modifiers, Special Modes...) are read straight from its
 // lines by P+'s codes, so every machine must have the same. Online the plugin writes every value
 // line (its defaults, the session's auto L-cancel; online_menu.cpp codeMenuLines). The lines are
-// found by the same layout the plugin uses (fudgepop's: +0 size u16, +2 type, +6 text offset,
-// +8 value, a selection's options pointer at +0x18). The per-player Character Select lines are
-// left out: P+ keeps the fighter being played in them.
-constexpr u32 CODE_MENU = 0x804E0000, CODE_MENU_SIZE = 0x2520, CODE_MENU_VALUE = 8;
+// read page by page: the header's +4 points at the main page, the pages follow one another, a
+// page is a 0x14-byte header (its +0 a zero halfword) and then its lines, each as long as its +0
+// says (fudgepop's layout: +0 size u16, +2 type, +6 text offset, +8 value, +0x10 default, a
+// selection's options pointer at +0x18; types 0-2 hold a value). The pages end at what is
+// neither. So a build whose menu is longer than P+'s own 0x2520 bytes has all of its lines here
+// (a tournament build's flight-mode lines sit past them); on P+ these are the lines a scan of
+// those bytes finds, in the same order, so its setup key is the one it always had (replays
+// compare it). The per-player Character Select lines are left out: P+ keeps the fighter being
+// played in them.
+constexpr u32 CODE_MENU = 0x804E0000, CODE_MENU_MAX = 0x8000, CODE_MENU_VALUE = 8;
+constexpr u32 CODE_MENU_MAIN_PAGE = 4, CODE_MENU_PAGE_HEADER = 0x14, CODE_MENU_DEFAULT = 0x10;
 
 struct CodeMenuLine
 {
   u32 addr;
   std::string text;
+  u32 def = 0;  // the value the menu's file gave it (+0x10)
 };
 
 // The value lines in the setup key's order.
 std::vector<CodeMenuLine> CodeMenuValueLines(const Guest& g)
 {
   std::vector<CodeMenuLine> out;
-  const u8* m = g.Ptr(CODE_MENU, CODE_MENU_SIZE);
+  const u8* m = g.Ptr(CODE_MENU, CODE_MENU_MAX);
   if (!m)
     return out;
-  for (u32 o = 0; o + 0x20 <= CODE_MENU_SIZE; o += 4)
+  const auto half = [m](u32 o) { return u32(m[o]) << 8 | m[o + 1]; };
+  const auto word = [m](u32 o) {
+    return u32(m[o]) << 24 | u32(m[o + 1]) << 16 | u32(m[o + 2]) << 8 | m[o + 3];
+  };
+  const u32 main_page = word(CODE_MENU_MAIN_PAGE);
+  if (main_page < CODE_MENU + 0x20 || main_page >= CODE_MENU + CODE_MENU_MAX || (main_page & 3))
+    return out;
+  for (u32 o = main_page - CODE_MENU; o + 0x20 <= CODE_MENU_MAX;)
   {
+    if (half(o) == 0)
+      o += CODE_MENU_PAGE_HEADER;
+    if (o + 0x20 > CODE_MENU_MAX)
+      break;
     const u8* l = m + o;
-    const u32 size = u32(l[0]) << 8 | l[1];
-    const u32 type = l[2], text = l[6];
-    if ((size & 3) || size < 0x20 || size > 0x400 || o + size > CODE_MENU_SIZE)
+    const u32 size = half(o), type = l[2], text = l[6];
+    if (size < 8 || (size & 3) || type > 8 || o + size > CODE_MENU_MAX)
+      break;
+    const u32 at = o;
+    o += size;
+    if (type > 2 || size < 0x20 || size > 0x400 || text < 0x1C || text >= size)
       continue;
-    if (type > 2 || text < 0x1C || text >= size)
-      continue;
-    const u32 options = u32(l[0x18]) << 24 | u32(l[0x19]) << 16 | u32(l[0x1A]) << 8 | l[0x1B];
-    if (type == 0 ? (options < CODE_MENU || options >= CODE_MENU + CODE_MENU_SIZE) : text != 0x20)
+    const u32 options = word(at + 0x18);
+    if (type == 0 ? (options < CODE_MENU || options >= CODE_MENU + CODE_MENU_MAX) : text != 0x20)
       continue;
     const std::string_view t(reinterpret_cast<const char*>(l) + text, size - text);
     if (!std::isalpha(static_cast<unsigned char>(t[0])))
@@ -1181,7 +1206,30 @@ std::vector<CodeMenuLine> CodeMenuValueLines(const Guest& g)
     }
     if (t.substr(0, percent).find("Character Select") != std::string_view::npos)
       continue;
-    out.push_back({CODE_MENU + o, std::string(t.substr(0, percent))});
+    out.push_back({CODE_MENU + at, std::string(t.substr(0, percent)), word(at + CODE_MENU_DEFAULT)});
+  }
+  return out;
+}
+
+// The Code Menu's value lines as another build's machine compares them (PeerData
+// SetupBuildDiff): per line, in the setup key's order, its name (XXH32 of its text) and the
+// value its own menu file gave it.
+std::vector<u8> SetupMenu(const Guest& g)
+{
+  std::vector<u8> out;
+  for (const auto& line : CodeMenuValueLines(g))
+  {
+    // The two lines the match never reads, which the plugin turns off online whatever the file
+    // says (the menu's activation, which another build may have under another name, and P+'s
+    // replay autosave): the value they hold stands for the file's, so that a build without a
+    // line of that name has nothing to refuse.
+    const bool unread = line.text.starts_with("Code Menu") || line.text.starts_with("Autosave Replays");
+    const u32 file_value = unread ? g.U32(line.addr + CODE_MENU_VALUE).value_or(line.def) : line.def;
+    for (u32 v : {XXH32(line.text.data(), line.text.size(), 0), file_value})
+    {
+      for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(static_cast<u8>(v >> shift));
+    }
   }
   return out;
 }
@@ -2866,6 +2914,9 @@ void SendState(bool tick = false)
       o["setup_key"] = picojson::value(Hex(s.setup_key));
       o["setup_start"] = picojson::value(static_cast<double>(s.setup_start));
       o["setup_cv"] = picojson::value(static_cast<double>(COUNTDOWN_INPUT_VERSION));
+      // Our Code Menu's lines, for a peer on another build of the game (about 1.3 KB).
+      if (!s.setup_menu.empty())
+        o["setup_menu"] = picojson::value(Hex(s.setup_menu));
     }
     o["lock"] = LockJson(s.local_lock);
     if (host && s.setup.game != 0)
@@ -3426,6 +3477,13 @@ void HandleControl(std::string_view text, const sf::IpAddress& from, u16 from_po
       const auto cv = PeerData::JsonUInt(get("setup_cv"), 0xFF);
       p.setup_start = sf ? std::optional<u32>(static_cast<u32>(*sf)) : std::nullopt;
       p.setup_cv = cv ? std::optional<u32>(static_cast<u32>(*cv)) : std::nullopt;
+      p.setup_menu.clear();
+      if (const auto* menu = get("setup_menu"); menu && menu->is<std::string>())
+      {
+        const std::string& mh = menu->get<std::string>();
+        if (const auto mb = PeerData::ParseHex(mh, std::min<size_t>(mh.size() / 2, 4096)))
+          p.setup_menu = *mb;
+      }
     }
   }
   if (const auto* x = get("lock"); x && x->is<picojson::object>())
@@ -10436,7 +10494,10 @@ void BeginReplay(Core::System& system)
       for (int shift = 0; shift < 32; shift += 8)
         id.push_back(static_cast<u8>(v >> shift));
     }
-    id.insert(id.end(), s.setup_key.begin(), s.setup_key.end());
+    // The host's key: between two builds of the game each machine's own differs (its Code Menu's
+    // lines), and the id is the same in every player's file.
+    const std::vector<u8>& id_key = host || hp->setup_key.empty() ? s.setup_key : hp->setup_key;
+    id.insert(id.end(), id_key.begin(), id_key.end());
     const XXH128_hash_t h = XXH3_128bits(id.data(), id.size());
     for (int k = 0; k < 8; ++k)
     {
@@ -10802,7 +10863,8 @@ bool PlaybackLoopTop(const Core::CPUThreadGuard& guard)
   const auto key = SetupKey(g);
   const auto recorded =
       PeerData::ReplaySetupKey(key, s.pb.setup_key, ReplayCodeMenuLines(g, CodeMenuValueLines(g)));
-  if (key != recorded)
+  // (The costumes are each card's own files: SetupAgrees.)
+  if (PeerData::SetupKeyWithoutCostumes(key) != PeerData::SetupKeyWithoutCostumes(recorded))
   {
     WARN_LOG_FMT(BRAWLBACK, "replay: the match's setup differs from the recording's:\n  here {}\n  file {}",
                  Hex(key), Hex(s.pb.setup_key));
@@ -10811,7 +10873,8 @@ bool PlaybackLoopTop(const Core::CPUThreadGuard& guard)
     if (!s.pb.play_anyway)
       return fail("its match could not be rebuilt here (the setup differs)");
   }
-  else if (key != s.pb.setup_key)
+  else if (PeerData::SetupKeyWithoutCostumes(key) !=
+           PeerData::SetupKeyWithoutCostumes(s.pb.setup_key))
   {
     INFO_LOG_FMT(BRAWLBACK, "replay: Code Menu lines the match does not read differ from the "
                             "recording's (not compared): {}",
@@ -10866,6 +10929,62 @@ bool PlaybackLoopTop(const Core::CPUThreadGuard& guard)
   return true;
 }
 
+// The barrier's setup hashes differ: do the two setups agree all the same? They do when the keys
+// differ only in what is each machine's own:
+// - A player's costume (PeerData::SetupKeyWithoutCostumes): the key has the file a costume
+//   number loads on that machine, and a card with more costumes than the other's, or with other
+//   files under its numbers, loads another (the game plugin gives a player whose costume number
+//   this card has no file for one it has; online_match.cpp). A skin is local.
+// - The Code Menu of another build of the game (a tournament build's, a player's own: other
+//   lines than ours, in another order), compared line by line (PeerData::SetupBuildDiff): a line
+//   both menus have holds the same value, a line only one has holds the value its own menu file
+//   gave it. Two machines with the same menu have the same values, as before.
+// Everything else in the key, the start frame and the countdown's input are the same as they
+// always had to be. Whether two builds then play alike is for the per-frame checksums to say, as
+// it always was for a player's own codes.
+static std::vector<std::string> SetupDisagreements(const PeerView& p)
+{
+  const auto mine = PeerData::SetupKeyWithoutCostumes(s.setup_key);
+  const auto theirs = PeerData::SetupKeyWithoutCostumes(p.setup_key);
+  if (p.setup_menu.empty() || s.setup_menu.empty())
+    return PeerData::SetupKeyDiff(mine, theirs);  // (a peer from before the menus were sent)
+  return PeerData::SetupBuildDiff(mine, s.setup_menu, theirs, p.setup_menu);
+}
+
+static bool SetupAgrees(int slot, const PeerView& p)
+{
+  if (p.setup_key.empty() || p.setup_menu.empty() || s.setup_menu.empty())
+    return false;
+  if (p.setup_start != std::optional<u32>(s.setup_start) ||
+      p.setup_cv != std::optional<u32>(COUNTDOWN_INPUT_VERSION))
+  {
+    return false;
+  }
+  if (HashSetupKey(p.setup_key, s.setup_start, COUNTDOWN_INPUT_VERSION) != p.setup_hash)
+    return false;
+  if (!SetupDisagreements(p).empty())
+    return false;
+  static u64 logged = 0;
+  if (logged != p.setup_hash)
+  {
+    logged = p.setup_hash;
+    if (s.setup_menu != p.setup_menu)
+    {
+      INFO_LOG_FMT(BRAWLBACK,
+                   "gprb: P{} plays another build of the game (its Code Menu has {} value lines, "
+                   "ours {}); the two setups agree",
+                   slot + 1, p.setup_menu.size() / 8, s.setup_menu.size() / 8);
+    }
+    else
+    {
+      INFO_LOG_FMT(BRAWLBACK,
+                   "gprb: P{}'s card shows other costumes than ours; the two setups agree",
+                   slot + 1);
+    }
+  }
+  return true;
+}
+
 // The barrier's setup hashes differ: which fields, from the key the peer sent with its hash (bug
 // report #40, where only the two hashes were logged and the other machine's logs were not to be
 // had). Both machines log it, each against the other's key.
@@ -10876,6 +10995,31 @@ static void LogSetupDifference(int slot, const PeerView& p)
     ERROR_LOG_FMT(BRAWLBACK, "gprb: P{} sent no setup key (an older build): our setup {}", slot + 1,
                   Hex(s.setup_key));
     return;
+  }
+  // What does not agree (SetupDisagreements), with the text of the Code Menu lines our menu has.
+  if (!p.setup_menu.empty() && !s.setup_menu.empty())
+  {
+    auto lines = SetupDisagreements(p);
+    for (std::string& line : lines)
+    {
+      for (const std::string& text : s.setup_menu_names)
+      {
+        const std::string name =
+            fmt::format("code menu line {:08x}", XXH32(text.data(), text.size(), 0));
+        if (const size_t at = line.find(name); at != std::string::npos)
+        {
+          line.replace(at, name.size(),
+                       fmt::format("code menu line \"{}\"", StripWhitespace(text)));
+        }
+      }
+    }
+    if (!lines.empty())
+    {
+      ERROR_LOG_FMT(BRAWLBACK, "gprb: P{}'s setup differs from ours{} in: {}", slot + 1,
+                    s.setup_menu != p.setup_menu ? " (it plays another build of the game)" : "",
+                    fmt::join(lines, "; "));
+      return;
+    }
   }
   const u64 theirs = HashSetupKey(p.setup_key, p.setup_start.value_or(0),
                                   static_cast<u8>(p.setup_cv.value_or(0)));
@@ -11330,6 +11474,10 @@ bool OnLoopTop(const Core::CPUThreadGuard& guard)
     WriteTestCodeMenuValues(system, g);
     s.setup_hash = SetupHash(g, StartFrame());
     s.setup_key = SetupKey(g);
+    s.setup_menu = SetupMenu(g);
+    s.setup_menu_names.clear();
+    for (const auto& line : CodeMenuValueLines(g))
+      s.setup_menu_names.push_back(line.text);
     s.setup_start = StartFrame();
     // Tests (PPR_GPRB_TEST_SETUP_DIFF=<port 1-4>): that player's key has its last byte changed (a
     // Code Menu value), as a machine that built another setup would have.
@@ -11426,7 +11574,7 @@ bool OnLoopTop(const Core::CPUThreadGuard& guard)
       if (p.left)
         return;
       if (p.at_s && p.setup_hash != 0 && s.setup_hash != 0 && p.setup_hash != s.setup_hash &&
-          differs.empty())
+          differs.empty() && !SetupAgrees(slot, p))
       {
         LogSetupDifference(slot, p);
         differs = s.ported ? fmt::format("match setup differs (local {:016x}, P{} {:016x})",

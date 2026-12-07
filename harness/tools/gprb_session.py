@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import shutil
 import socket
 import struct
@@ -414,7 +415,25 @@ def run_session(preset: str, cpu: str, args: argparse.Namespace, run: int) -> Di
             kw["rtc"] = rtc_b
         if "host" in name and args.rtc_a:
             kw["rtc"] = args.rtc_a
-        inst = orig(name, **kw)
+        # One peer on another build: its instance is made from another template user folder (its
+        # own SD card), as a player whose card is not the one the other plays on.
+        template = args.template_b if "join" in name else args.template_a
+        saved = os.environ.get("PPHARNESS_TEMPLATE")
+        if template:
+            os.environ["PPHARNESS_TEMPLATE"] = str(Path(template).resolve())
+        try:
+            inst = orig(name, **kw)
+        finally:
+            if template:
+                if saved is None:
+                    os.environ.pop("PPHARNESS_TEMPLATE", None)
+                else:
+                    os.environ["PPHARNESS_TEMPLATE"] = saved
+        # Which of P+'s launcher files this player boots ("offline": RSBE01.GCT, "netplay":
+        # NETPLAY.GCT, the one Play boots): a card without a netplay codeset boots the offline one.
+        boot = args.boot_b if "join" in name else args.boot_a
+        if boot:
+            inst.boot = boot
         if "join" in name:
             inst.env.update(dict(e.split("=", 1) for e in args.env_b))
         sd = args.sd_b if "join" in name else args.sd_a
@@ -431,7 +450,6 @@ def run_session(preset: str, cpu: str, args: argparse.Namespace, run: int) -> Di
         # per run: <dir>/r<run>/pl.<host|join>.m<match>.
         d = Path(args.pass_log, f"r{run}").resolve()
         d.mkdir(parents=True, exist_ok=True)
-        import os
         os.environ["PPR_GPRB_PASS_LOG"] = str(d / "pl")
     try:
         with G.instances(specs) as (ia, ib), _keep_logs(args, [ia, ib], rep):
@@ -912,6 +930,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--poke-b", action="append", default=[], metavar="ADDR=HEX",
                     help="diagnostics: write these bytes into the joiner's memory on its first CSS, e.g. "
                          "0x9017BE78=00 (Brawl's saved widescreen flag off)")
+    ap.add_argument("--template-a", default=None, metavar="DIR",
+                    help="host A's template user folder (its own SD card) instead of PPHARNESS_TEMPLATE")
+    ap.add_argument("--template-b", default=None, metavar="DIR",
+                    help="joiner B's template user folder: the two players on different builds")
+    ap.add_argument("--boot-a", default=None, choices=["offline", "netplay"],
+                    help="the launcher file host A boots (default: the offline one)")
+    ap.add_argument("--boot-b", default=None, choices=["offline", "netplay"],
+                    help="the launcher file joiner B boots")
     ap.add_argument("--sd-a", action="append", default=[], metavar="LOCAL=SD_PATH|-SD_PATH",
                     help="the host's SD card only: add (or with a leading -, remove) a file")
     ap.add_argument("--sd-b", action="append", default=[], metavar="LOCAL=SD_PATH|-SD_PATH",

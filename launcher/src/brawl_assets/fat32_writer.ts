@@ -669,6 +669,25 @@ export class Fat32Volume {
     return true;
   }
 
+  /** Deletes a directory that has nothing in it. Returns false if it did not exist or is not empty. */
+  async removeEmptyDir(p: string): Promise<boolean> {
+    const e = await this.lookup(p);
+    if (!e || e.slotOffsets.length === 0) {
+      return false;
+    }
+    if (!e.isDirectory) {
+      throw new FatError(`${p} is a file`);
+    }
+    if ((await this.listDir(e.firstCluster)).length > 0) {
+      return false;
+    }
+    this.freeChain(e.firstCluster);
+    for (const off of e.slotOffsets) {
+      await this.write(off, Buffer.from([0xe5]));
+    }
+    return true;
+  }
+
   /** Adds or replaces a file, creating missing parent directories. Call flush() or close() after. */
   async writeFile(p: string, data: Buffer): Promise<void> {
     const parts = splitPath(p);
@@ -775,4 +794,214 @@ async function readExactly(fh: fs.promises.FileHandle, pos: number, len: number)
     done += bytesRead;
   }
   return buf;
+}
+
+const GROW_COPY_BYTES = 8 * 1024 * 1024;
+/** The unit of an SDHC card's capacity (its CSD register's C_SIZE counts these). */
+export const SDHC_CAPACITY_UNIT = 512 * 1024;
+
+/**
+ * Makes the FAT32 volume of an image at least `extraBytes` larger, up to the next multiple of 512 KiB
+ * of the image: the file is extended, the new clusters are free, and every file keeps its cluster
+ * numbers. The FATs of a larger volume are
+ * longer, so the data region moves up by what they gained (the whole card is rewritten once:
+ * seconds for a 2 GB card). Returns the image's new size.
+ *
+ * Not safe against a crash midway: call it on a copy that is thrown away when it fails. The
+ * volume must be the last thing in the image (a partitionless card, or the last partition).
+ */
+export async function growFat32Image(imagePath: string, extraBytes: number): Promise<number> {
+  const fh = await fs.promises.open(imagePath, "r+");
+  try {
+    const write = async (pos: number, data: Buffer) => {
+      let done = 0;
+      while (done < data.length) {
+        done += (await fh.write(data, done, data.length - done, pos + done)).bytesWritten;
+      }
+    };
+    const s0 = await readExactly(fh, 0, 512);
+    let base = 0;
+    let partitionEntry = -1;
+    if (!looksLikeFat32Bpb(s0)) {
+      for (let i = 0; i < 4 && partitionEntry < 0; i++) {
+        const e = 0x1be + i * 16;
+        if ([0x0b, 0x0c, 0x1b, 0x1c].includes(s0[e + 4]) && s0.readUInt32LE(e + 8) !== 0) {
+          partitionEntry = e;
+          base = s0.readUInt32LE(e + 8) * 512;
+        }
+      }
+      if (s0[510] !== 0x55 || s0[511] !== 0xaa || partitionEntry < 0) {
+        throw new FatError("no FAT32 volume found");
+      }
+      for (let i = 0; i < 4; i++) {
+        const e = 0x1be + i * 16;
+        if (s0[e + 4] !== 0 && s0.readUInt32LE(e + 8) * 512 > base) {
+          throw new FatError("the FAT32 partition is not the last one of the image");
+        }
+      }
+    }
+    const bs = base === 0 ? s0 : await readExactly(fh, base, 512);
+    if (!looksLikeFat32Bpb(bs)) {
+      throw new FatError("not a FAT32 volume");
+    }
+    const bps = bs.readUInt16LE(11);
+    const spc = bs[13];
+    const reserved = bs.readUInt16LE(14);
+    const numFats = bs[16];
+    const totalSectors = bs.readUInt32LE(32);
+    const fatSectors = bs.readUInt32LE(36);
+    const fsInfoSector = bs.readUInt16LE(48);
+    const backupSector = bs.readUInt16LE(50);
+    const clusterSize = bps * spc;
+    const clusters = Math.floor((totalSectors - (reserved + numFats * fatSectors)) / spc);
+    const added = Math.ceil(extraBytes / clusterSize);
+    if (added <= 0) {
+      return (await fh.stat()).size;
+    }
+    // The image ends on a multiple of 512 KiB: Dolphin gives an SDHC card's capacity in that unit,
+    // rounded down, so a volume that ended anywhere else would be up to 512 KiB longer than the
+    // card the game is told it has. A few more clusters reach the next multiple; the FATs may be
+    // a sector longer than they need to be for the data region to start where that works out.
+    let newClusters = clusters + added;
+    let newFatSectors = Math.max(fatSectors, Math.ceil(((newClusters + 2) * 4) / bps));
+    const totalFor = (c: number, f: number) => reserved + numFats * f + c * spc;
+    search: for (let more = 0; more <= (2 * SDHC_CAPACITY_UNIT) / clusterSize; more++) {
+      const c = clusters + added + more;
+      const fatMin = Math.max(fatSectors, Math.ceil(((c + 2) * 4) / bps));
+      for (let f = fatMin; f <= fatMin + spc; f++) {
+        if ((base + totalFor(c, f) * bps) % SDHC_CAPACITY_UNIT === 0) {
+          newClusters = c;
+          newFatSectors = f;
+          break search;
+        }
+      }
+    }
+    const newTotalSectors = totalFor(newClusters, newFatSectors);
+    if (newTotalSectors > 0xffffffff) {
+      throw new FatError("the SD card image cannot be made that large");
+    }
+    const fatOffset = base + reserved * bps;
+    const dataOffset = fatOffset + numFats * fatSectors * bps;
+    const shift = numFats * (newFatSectors - fatSectors) * bps;
+    const newSize = base + newTotalSectors * bps;
+    const fat = await readExactly(fh, fatOffset, fatSectors * bps);
+    await fh.truncate(newSize);
+    // The data region moves up, last chunk first, so nothing is overwritten before it is read.
+    if (shift > 0) {
+      let left = clusters * clusterSize;
+      while (left > 0) {
+        const n = Math.min(GROW_COPY_BYTES, left);
+        left -= n;
+        await write(dataOffset + left + shift, await readExactly(fh, dataOffset + left, n));
+      }
+    }
+    const newFat = Buffer.alloc(newFatSectors * bps);
+    fat.copy(newFat, 0, 0, Math.min(fat.length, (clusters + 2) * 4));
+    for (let k = 0; k < numFats; k++) {
+      await write(fatOffset + k * newFatSectors * bps, newFat);
+    }
+    for (const sector of backupSector && backupSector !== 0xffff ? [0, backupSector] : [0]) {
+      const boot = await readExactly(fh, base + sector * bps, 512);
+      if (looksLikeFat32Bpb(boot)) {
+        boot.writeUInt32LE(newTotalSectors, 32);
+        boot.writeUInt32LE(newFatSectors, 36);
+        await write(base + sector * bps, boot);
+      }
+    }
+    if (fsInfoSector && fsInfoSector !== 0xffff) {
+      const info = await readExactly(fh, base + fsInfoSector * bps, 512);
+      const free = info.readUInt32LE(0x1e8);
+      if (
+        info.toString("latin1", 0, 4) === "RRaA" &&
+        info.toString("latin1", 0x1e4, 0x1e8) === "rrAa" &&
+        free <= clusters
+      ) {
+        info.writeUInt32LE(free + newClusters - clusters, 0x1e8);
+        await write(base + fsInfoSector * bps, info);
+      }
+    }
+    if (partitionEntry >= 0) {
+      const mbr = await readExactly(fh, 0, 512);
+      mbr.writeUInt32LE(newTotalSectors, partitionEntry + 12);
+      await write(0, mbr);
+    }
+    await fh.sync();
+    return newSize;
+  } finally {
+    await fh.close();
+  }
+}
+
+const FORMAT_SECTOR = 512;
+const FORMAT_SECTORS_PER_CLUSTER = 8;
+const FORMAT_RESERVED_SECTORS = 32;
+
+/**
+ * Creates `imagePath` as an empty FAT32 card of `bytes` (a multiple of 512 KiB, as an SD card's
+ * capacity is counted: SDHC_CAPACITY_UNIT), laid out as `mkfs.fat -F 32` lays out the cards the
+ * game is known to read: no partition table, 512-byte sectors, 4 KiB clusters, 32 reserved
+ * sectors with FSInfo at 1 and the backup boot sector at 6, two FATs, the data region on a
+ * cluster boundary, and the root directory in cluster 2. The file is new and sparse: only the
+ * boot sectors and the start of each FAT are written.
+ */
+export async function formatFat32Image(imagePath: string, bytes: number): Promise<void> {
+  if (bytes % SDHC_CAPACITY_UNIT !== 0) {
+    throw new FatError("an SD card image is a multiple of 512 KiB");
+  }
+  const spc = FORMAT_SECTORS_PER_CLUSTER;
+  const totalSectors = bytes / FORMAT_SECTOR;
+  // Long enough for every cluster the rest holds, and a multiple of 4 sectors, so that the two
+  // FATs after the 32 reserved sectors end on a cluster boundary.
+  let fatSectors = Math.ceil((((totalSectors - FORMAT_RESERVED_SECTORS) / spc + 2) * 4) / FORMAT_SECTOR);
+  fatSectors = Math.ceil(fatSectors / 4) * 4;
+  const clusters = Math.floor((totalSectors - FORMAT_RESERVED_SECTORS - 2 * fatSectors) / spc);
+  if (clusters < 65525 || totalSectors > 0xffffffff) {
+    throw new FatError("a FAT32 card with 4 KiB clusters is between 257 MB and 2 TB");
+  }
+  const boot = Buffer.alloc(FORMAT_SECTOR);
+  Buffer.from([0xeb, 0x58, 0x90]).copy(boot);
+  boot.write("mkfs.fat", 3, "latin1");
+  boot.writeUInt16LE(FORMAT_SECTOR, 11);
+  boot[13] = spc;
+  boot.writeUInt16LE(FORMAT_RESERVED_SECTORS, 14);
+  boot[16] = 2;
+  boot[21] = 0xf8;
+  boot.writeUInt16LE(63, 24); // sectors per track and heads, as for any card without a geometry
+  boot.writeUInt16LE(255, 26);
+  boot.writeUInt32LE(totalSectors, 32);
+  boot.writeUInt32LE(fatSectors, 36);
+  boot.writeUInt32LE(2, 44); // root directory cluster
+  boot.writeUInt16LE(1, 48); // FSInfo
+  boot.writeUInt16LE(6, 50); // backup boot sector
+  boot[64] = 0x80;
+  boot[66] = 0x29;
+  boot.writeUInt32LE((Date.now() / 1000) >>> 0, 67); // volume id
+  boot.write("NO NAME    FAT32   ", 71, "latin1");
+  boot[510] = 0x55;
+  boot[511] = 0xaa;
+  const info = Buffer.alloc(FORMAT_SECTOR);
+  info.write("RRaA", 0, "latin1");
+  info.write("rrAa", 0x1e4, "latin1");
+  info.writeUInt32LE(clusters - 1, 0x1e8); // the root directory has one
+  info.writeUInt32LE(3, 0x1ec);
+  info[510] = 0x55;
+  info[511] = 0xaa;
+  const fat = Buffer.alloc(12);
+  fat.writeUInt32LE(0x0ffffff8, 0);
+  fat.writeUInt32LE(0x0fffffff, 4);
+  fat.writeUInt32LE(0x0fffffff, 8);
+  const fh = await fs.promises.open(imagePath, "wx");
+  try {
+    await fh.truncate(bytes);
+    for (const copy of [0, 6]) {
+      await fh.write(boot, 0, FORMAT_SECTOR, copy * FORMAT_SECTOR);
+      await fh.write(info, 0, FORMAT_SECTOR, (copy + 1) * FORMAT_SECTOR);
+    }
+    for (let k = 0; k < 2; k++) {
+      await fh.write(fat, 0, fat.length, (FORMAT_RESERVED_SECTORS + k * fatSectors) * FORMAT_SECTOR);
+    }
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
 }

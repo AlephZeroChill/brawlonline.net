@@ -455,6 +455,29 @@ namespace OnlineMatch {
                 p[0x01] = 3;                         // none
             }
         }
+        // A costume number this card has no file for (another build's card has more costumes
+        // than this one: a skin of its own): one of the character's costumes here. The player sees
+        // their own on their machine; a skin is each machine's own picture (Dolphin's barrier
+        // does not compare the costumes' files, GameplaySession.cpp SetupAgrees).
+        for (int i = 0; i < se.numPlayers && i < 4; i++) {
+            if (!se.players[i].present || alt[i]) continue;
+            u8 colours[0x20];
+            int n = costumeList(se.players[i].charKind, colours);
+            if (n <= 0 || costume[i] < n) continue;
+            // The first one nobody else of that character wears, so that no other player's
+            // costume has to move (distinctCostumes below moves the later port's).
+            u8 pick = 0;
+            for (int c = 0; c < n; c++) {
+                bool used = false;
+                for (int j = 0; j < se.numPlayers && j < 4; j++) {
+                    if (j != i && se.players[j].present && se.players[j].charKind == se.players[i].charKind &&
+                        !(se.players[j].costume & PPOM::COSTUME_ALTS) &&
+                        (se.players[j].costume & PPOM::COSTUME_COLOUR) == c) used = true;
+                }
+                if (!used) { pick = (u8)c; break; }
+            }
+            costume[i] = pick;
+        }
         if (!teamColours) distinctCostumes(se, costume, alt);
         for (int i = 0; i < se.numPlayers && i < 4; i++) {
             if (se.players[i].present) sel[SEL_PLAYERS + i * PLAYER_SIZE + 0x05] = costume[i];

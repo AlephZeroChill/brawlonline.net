@@ -862,6 +862,116 @@ TEST(PeerData, SetupKeyDiffNamesTheFields)
                                       "set rule +0x02 01, peer 02"}));
 }
 
+// Two builds of the game: a menu of 8 bytes a line (the line's name, the value its file gave it)
+// for a key's Code Menu values (Key40: 81 lines from +0x85).
+static std::vector<u8> MenuOf(const std::vector<u8>& key, size_t lines, u32 first_name = 1)
+{
+  std::vector<u8> menu;
+  for (size_t i = 0; i < lines; ++i)
+  {
+    const u32 name = first_name + static_cast<u32>(i);
+    for (int shift = 24; shift >= 0; shift -= 8)
+      menu.push_back(static_cast<u8>(name >> shift));
+    menu.insert(menu.end(), key.begin() + 0x85 + 4 * i, key.begin() + 0x85 + 4 * i + 4);
+  }
+  return menu;
+}
+
+TEST(PeerData, SetupBuildDiffComparesTheCodeMenuByLine)
+{
+  const auto mine = Key40();
+  const auto mine_menu = MenuOf(mine, 81);
+  EXPECT_TRUE(SetupBuildDiff(mine, mine_menu, mine, mine_menu).empty());
+
+  // Another build: its menu has the same lines in another order (the last one first) and two of
+  // its own after them, each at its file's value.
+  auto theirs = mine;
+  auto theirs_menu = mine_menu;
+  std::rotate(theirs.begin() + 0x85, theirs.end() - 4, theirs.end());
+  std::rotate(theirs_menu.begin(), theirs_menu.end() - 8, theirs_menu.end());
+  for (u32 name : {1000u, 1001u})
+  {
+    const u8 line[8] = {0, 0, static_cast<u8>(name >> 8), static_cast<u8>(name), 0, 0, 0, 7};
+    theirs_menu.insert(theirs_menu.end(), line, line + 8);
+    theirs.insert(theirs.end(), line + 4, line + 8);
+  }
+  ASSERT_NE(mine, theirs);
+  EXPECT_TRUE(SetupBuildDiff(mine, mine_menu, theirs, theirs_menu).empty());
+  EXPECT_TRUE(SetupBuildDiff(theirs, theirs_menu, mine, mine_menu).empty());
+
+  // A line both have holds another value there, even the one its own file gave it.
+  auto other = theirs;
+  auto other_menu = theirs_menu;
+  other[0x85 + 4 * 5 + 3] ^= 1;       // their sixth line is our fifth (name 5)
+  other_menu[8 * 5 + 7] ^= 1;
+  const u32 ours = u32(mine[0x85 + 4 * 4]) << 24 | u32(mine[0x85 + 4 * 4 + 1]) << 16 |
+                   u32(mine[0x85 + 4 * 4 + 2]) << 8 | mine[0x85 + 4 * 4 + 3];
+  EXPECT_EQ(SetupBuildDiff(mine, mine_menu, other, other_menu),
+            (std::vector<std::string>{
+                fmt::format("code menu line 00000005 {:08x}, peer {:08x}", ours, ours ^ 1)}));
+  EXPECT_EQ(SetupBuildDiff(other, other_menu, mine, mine_menu),
+            (std::vector<std::string>{
+                fmt::format("code menu line 00000005 {:08x}, peer {:08x}", ours ^ 1, ours)}));
+
+  // A line only they have was changed from its file's value.
+  other = theirs;
+  other.back() = 8;
+  EXPECT_EQ(SetupBuildDiff(mine, mine_menu, other, theirs_menu),
+            (std::vector<std::string>{
+                "code menu line 000003e9 (only the peer's) 00000008, its file's 00000007"}));
+  EXPECT_EQ(SetupBuildDiff(other, theirs_menu, mine, mine_menu),
+            (std::vector<std::string>{
+                "code menu line 000003e9 (only ours) 00000008, its file's 00000007"}));
+
+  // Each player's own lines repeat a name: the n-th of it on one is the n-th on the other.
+  auto twice_menu = mine_menu;
+  twice_menu[8 * 1 + 3] = 1;  // the second line has the first one's name
+  EXPECT_TRUE(SetupBuildDiff(mine, twice_menu, mine, twice_menu).empty());
+  other = mine;
+  std::swap_ranges(other.begin() + 0x85, other.begin() + 0x85 + 4, other.begin() + 0x85 + 4);
+  if (!std::equal(mine.begin() + 0x85, mine.begin() + 0x85 + 4, mine.begin() + 0x85 + 4))
+    EXPECT_FALSE(SetupBuildDiff(mine, twice_menu, other, twice_menu).empty());
+
+  // What is not the Code Menu is compared as between two machines of one build.
+  other = theirs;
+  other[0x23] = 0x17;
+  EXPECT_EQ(SetupBuildDiff(mine, mine_menu, other, theirs_menu),
+            (std::vector<std::string>{"P1 costume 00, peer 17"}));
+  // After the Code Menu's values: a desync restart's restore.
+  other = theirs;
+  other.push_back(3);
+  EXPECT_EQ(SetupBuildDiff(mine, mine_menu, other, theirs_menu),
+            (std::vector<std::string>{"a restart's restore or the special modes"}));
+  // A menu that does not fit its key.
+  EXPECT_FALSE(SetupBuildDiff(mine, MenuOf(mine, 81), theirs, mine_menu).empty() &&
+               SetupBuildDiff(mine, mine_menu, mine, std::vector<u8>(8 * 90)).empty());
+}
+
+TEST(PeerData, SetupKeyWithoutCostumesLeavesTheRest)
+{
+  // Each player's costume is the fourth byte of its record (from +0x20; five bytes each in a
+  // team battle): a card with other costume files has another one there, and nothing else.
+  const auto mine = Key40();
+  auto theirs = mine;
+  for (size_t p = 0; p < 4; ++p)
+    theirs[0x20 + 4 * p + 3] ^= 0x15;
+  ASSERT_NE(mine, theirs);
+  EXPECT_EQ(SetupKeyWithoutCostumes(mine), SetupKeyWithoutCostumes(theirs));
+  theirs[0x20 + 4 + 2] ^= 1;  // P2's stocks
+  EXPECT_EQ(SetupKeyDiff(SetupKeyWithoutCostumes(mine), SetupKeyWithoutCostumes(theirs)).size(), 1u);
+
+  auto teams = mine;
+  teams[0x0B] = 1;
+  for (int p = 3; p >= 0; --p)
+    teams.insert(teams.begin() + 0x20 + 4 * p + 4, static_cast<u8>(p & 1));
+  auto other = teams;
+  other[0x20 + 5 * 2 + 3] ^= 0x07;
+  EXPECT_EQ(SetupKeyWithoutCostumes(teams), SetupKeyWithoutCostumes(other));
+  other[0x20 + 5 * 2 + 4] ^= 1;  // P3's team
+  EXPECT_NE(SetupKeyWithoutCostumes(teams), SetupKeyWithoutCostumes(other));
+  EXPECT_EQ(SetupKeyWithoutCostumes({1, 2, 3}), (std::vector<u8>{1, 2, 3}));
+}
+
 TEST(PeerData, SetupKeyDiffFollowsTheKeysLayout)
 {
   // A team battle: every player has a fifth byte, so everything after the players moves by 4.

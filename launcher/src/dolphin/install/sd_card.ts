@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { FatImage } from "@brawl_assets/fat32";
-import { Fat32Volume } from "@brawl_assets/fat32_writer";
+import { Fat32Volume, growFat32Image } from "@brawl_assets/fat32_writer";
 import { createHash } from "crypto";
 import fs from "fs";
 import path from "path";
@@ -13,6 +13,17 @@ import type { ByteProgress, CopyOptions } from "utils/copy_file";
 import { copyFileWithProgress } from "utils/copy_file";
 
 import { asDiskSpaceError } from "./disk_space";
+import type { OnlineCardPlan, OnlineReference, StockFile } from "./online_card";
+import {
+  applyOnlineCard,
+  describePlan,
+  isEmptyPlan,
+  ONLINE_CARD_VERSION,
+  OnlineCardError,
+  onlineReferenceId,
+  planNeedsBytes,
+  planOnlineCard,
+} from "./online_card";
 import type { PluginLocation } from "./paths";
 import { PLUGIN_SD_PATH } from "./paths";
 
@@ -33,6 +44,8 @@ const PPLUS_REPLAY_NAME = /^rp_\d{6}_\d{4}_\d{2}\.bin$/i;
 export const SD_LOW_FREE_BYTES = 16 * 1024 * 1024;
 /** ...until this much is free (or none is left). */
 export const SD_PRUNED_FREE_BYTES = 32 * 1024 * 1024;
+/** Added on top of what a conversion needs when the copy is made larger for it (directories grow too). */
+const SD_GROW_SLACK_BYTES = 1024 * 1024;
 
 export type PluginBinary = {
   data: Buffer;
@@ -49,6 +62,14 @@ export type PatchedSdManifest = {
   plugin: { sha256: string; size: number; sdPath: string; from: string };
   /** The copy's `variant` (another Project+ release's files on it, pplus_versions.ts); absent: none. */
   variant?: string;
+  /**
+   * The card was set against Project+'s own (online_card.ts) with this conversion version and
+   * reference. `converted`: it loaded another layout somewhere and the copy was changed (`summary`
+   * says how); false: it agrees with Project+ and the copy is the card as it is. Absent: not checked.
+   */
+  online?: { version: number; reference: string; converted: boolean; summary: string };
+  /** The copy's size when the conversion made it larger than the card; absent: the card's size. */
+  size?: number;
   updatedAt: string;
 };
 
@@ -56,9 +77,10 @@ export type PatchedSdManifest = {
  * - `copied`: the image was (re)created from the source card and patched.
  * - `replaced`: the plugin changed and was replaced inside the existing copy.
  * - `repaired`: the plugin in the copy did not match the manifest and was rewritten.
+ * - `converted`: the existing copy was made the card it plays online with (online_card.ts).
  * - `unchanged`: nothing was written.
  */
-export type SdInstallAction = "copied" | "replaced" | "repaired" | "unchanged";
+export type SdInstallAction = "copied" | "replaced" | "repaired" | "converted" | "unchanged";
 
 export type SdInstallResult = {
   image: string;
@@ -98,6 +120,19 @@ export type SdInstallOptions = {
    * for replays, pplus_versions.ts). `id` names them: a copy made with another id is made again.
    */
   variant?: { id: string; apply: (image: string) => Promise<void> };
+  /**
+   * Makes the copy the card it plays online with (online_card.ts): a custom build's stages and
+   * Code Menu are brought to Project+'s. The player's card is set against `reference` once (its
+   * verdict is kept in the manifest), which only reads it; a card of Project+ itself is left as
+   * it is. `stockCard` is asked only for a card that needs Project+'s own files: a card of the
+   * release that has them (only read), or null when there is none.
+   */
+  online?: {
+    reference: OnlineReference;
+    stockCard: (files: StockFile[]) => Promise<string | null>;
+    /** Test hook: the copy is made larger when the conversion would leave less than this free. */
+    keepFreeBytes?: number;
+  };
 };
 
 export class SdCardError extends Error {}
@@ -340,6 +375,10 @@ async function exists(p: string): Promise<boolean> {
  * If patching the existing copy fails, the copy is recreated from the source once.
  * Before the patch, a copy (or fresh copy) with little free space loses P+'s oldest replays
  * (`pruneGameReplays`).
+ * With `online`, the card is set against Project+'s own once per card and reference (the verdict
+ * is kept in the manifest): a custom build's copy is converted (online_card.ts), in the fresh copy
+ * after the plugin is on it or in an existing copy in place; a copy converted for another
+ * reference is made again from the card.
  * The manifest is written last, after the image verified.
  */
 export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdInstallResult> {
@@ -370,6 +409,80 @@ export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdI
     manifest.source.mtimeMs !== source.mtimeMs ||
     manifest.variant !== opts.variant?.id;
 
+  // The card against Project+'s own (online_card.ts). The verdict is kept with the copy, so a
+  // card that did not change is not read again: for a card of Project+ itself, Play does nothing
+  // more than compare these two values.
+  const onlineWanted = opts.online
+    ? { version: ONLINE_CARD_VERSION, reference: onlineReferenceId(opts.online.reference) }
+    : null;
+  const onlineUpToDate =
+    manifest?.online?.version === onlineWanted?.version && manifest?.online?.reference === onlineWanted?.reference;
+  let onlineRecord = manifest?.online;
+  let copySize = manifest?.size;
+  let recordChanged = false;
+
+  type PreparedOnline = { plan: OnlineCardPlan; stockCard: string | null; record: PatchedSdManifest["online"] };
+  /** Reads the player's card and gets what its conversion needs. Nothing is written. */
+  const prepareOnline = async (): Promise<PreparedOnline | null> => {
+    if (!opts.online || !onlineWanted) {
+      return null;
+    }
+    const started = Date.now();
+    let plan: OnlineCardPlan;
+    const card = await FatImage.open(opts.sourceImage);
+    try {
+      plan = await planOnlineCard(card, opts.online.reference);
+    } finally {
+      await card.close();
+    }
+    log(`SD card ${opts.sourceImage} against Project+'s: ${describePlan(plan)} (${Date.now() - started} ms)`);
+    let stockCard: string | null = null;
+    if (plan.stockFiles.length > 0) {
+      stockCard = await opts.online.stockCard(plan.stockFiles);
+      if (!stockCard) {
+        throw new OnlineCardError(
+          `Your SD card is a custom build of Project+: ${plan.stockFiles.length} of its stage files load another ` +
+            `layout than Project+'s, and to play online the launcher's copy of the card gets Project+'s own ` +
+            `instead. No Project+ card to take them from was found.`,
+        );
+      }
+    }
+    const record = { ...onlineWanted, converted: !isEmptyPlan(plan), summary: describePlan(plan) };
+    return { plan, stockCard, record };
+  };
+  /**
+   * Converts the copy `img`. A copy the conversion would leave nearly full (one real build has
+   * 76 MB free and needs 180 MB of Project+'s stages) is first made larger by what the conversion
+   * adds, so the game has the room to write that it had. Returns the copy's size when it grew.
+   */
+  const applyOnline = async (img: string, { plan, stockCard }: PreparedOnline): Promise<number | undefined> => {
+    if (isEmptyPlan(plan)) {
+      return undefined;
+    }
+    const started = Date.now();
+    await assertNotProtected(img, stockCard ? [...protectedPaths, stockCard] : protectedPaths);
+    const reader = await Fat32Volume.open(img);
+    let freeBytes: number;
+    let needBytes: number;
+    try {
+      freeBytes = reader.freeClusters() * reader.clusterSize;
+      needBytes = planNeedsBytes(plan, reader.clusterSize);
+    } finally {
+      await reader.close();
+    }
+    let size: number | undefined;
+    if (needBytes > 0 && freeBytes - needBytes < (opts.online?.keepFreeBytes ?? SD_PRUNED_FREE_BYTES)) {
+      size = await growFat32Image(img, needBytes + SD_GROW_SLACK_BYTES);
+      log(
+        `SD card copy ${img} had ${(freeBytes / 1024 / 1024).toFixed(1)} MB free and the conversion adds ` +
+          `${(needBytes / 1024 / 1024).toFixed(1)} MB: made it ${size} bytes`,
+      );
+    }
+    await applyOnlineCard(img, plan, stockCard, { log });
+    log(`SD card copy ${img} converted to play online in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+    return size;
+  };
+
   // A failed prune leaves the copy as it was (the FAT check after it found a problem the delete
   // made, or the card could not be read): Play goes on, as before pruning existed.
   const prune = async (img: string) => {
@@ -389,12 +502,14 @@ export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdI
   };
 
   const finish = async (action: SdInstallAction): Promise<SdInstallResult> => {
-    if (action !== "unchanged" || !manifest) {
+    if (action !== "unchanged" || !manifest || recordChanged) {
       const next: PatchedSdManifest = {
         version: 1,
         source,
         plugin: { sha256: plugin.sha256, size: plugin.data.length, sdPath, from: plugin.source },
         ...(opts.variant ? { variant: opts.variant.id } : {}),
+        ...(onlineRecord ? { online: onlineRecord } : {}),
+        ...(copySize !== undefined ? { size: copySize } : {}),
         updatedAt: new Date().toISOString(),
       };
       await writeJsonAtomic(manifestFile, next);
@@ -403,6 +518,9 @@ export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdI
   };
 
   const freshCopy = async (): Promise<SdInstallResult> => {
+    // Before anything is removed or copied: a custom build whose conversion cannot be done
+    // (Project+'s own files could not be got) leaves the copy as it was.
+    const prepared = await prepareOnline();
     // Drop the manifest first: an interrupted copy or patch must never look up to date.
     await fs.promises.rm(manifestFile, { force: true });
     await fs.promises.rm(image, { force: true });
@@ -431,6 +549,8 @@ export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdI
         await opts.variant.apply(partial);
       }
       await patchImage(partial, plugin.data, sdPath, { protectedPaths, log });
+      copySize = prepared ? await applyOnline(partial, prepared) : undefined;
+      onlineRecord = prepared?.record;
       how = `${how} in ${copiedIn} s`;
     } catch (err) {
       await fs.promises.rm(partial, { force: true }).catch(() => undefined);
@@ -452,11 +572,37 @@ export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdI
       manifest!.plugin.sha256 === plugin.sha256 &&
       manifest!.plugin.sdPath === sdPath
     ) {
-      return finish("unchanged");
+      if (onlineUpToDate) {
+        return finish("unchanged");
+      }
+      // Not set against Project+'s yet (the launcher updated while the other Dolphin ran): that
+      // only reads the player's card, and a card that agrees with Project+ needs no change.
+      if (opts.online && !manifest!.online?.converted) {
+        const card = await FatImage.open(opts.sourceImage);
+        let plan: OnlineCardPlan;
+        try {
+          plan = await planOnlineCard(card, opts.online.reference);
+        } finally {
+          await card.close();
+        }
+        if (isEmptyPlan(plan)) {
+          onlineRecord = { ...onlineWanted!, converted: false, summary: describePlan(plan) };
+          recordChanged = true;
+          return finish("unchanged");
+        }
+      }
     }
     throw new SdCardInUseError(
       `The SD card copy ${image} needs an update, but another Dolphin has it open ` +
-        `(${!imageExists ? "no copy" : sourceChanged ? "the source card changed" : "the plugin changed"}).`,
+        `(${
+          !imageExists
+            ? "no copy"
+            : sourceChanged
+            ? "the source card changed"
+            : manifest!.plugin.sha256 !== plugin.sha256 || manifest!.plugin.sdPath !== sdPath
+            ? "the plugin changed"
+            : "it is a custom build not yet converted to play online"
+        }).`,
     );
   }
 
@@ -468,11 +614,38 @@ export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdI
   // Ganondorf, whose folders are in the card's last 60 MB). The checks below read only the FAT
   // and the plugin, both near the start.
   const imageSize = (await fs.promises.stat(image)).size;
-  if (imageSize !== source.size) {
-    log(`The SD card copy ${image} has ${imageSize} bytes, its card ${source.size}; copying it again`);
+  if (imageSize !== (manifest!.size ?? source.size)) {
+    log(
+      `The SD card copy ${image} has ${imageSize} bytes, its card ${manifest!.size ?? source.size}; copying it again`,
+    );
+    return freshCopy();
+  }
+  if (!onlineUpToDate && manifest!.online?.converted) {
+    // What an earlier conversion (or another reference) wrote is not undone in place.
+    log(`The SD card copy ${image} was converted to play online another way; copying it again`);
     return freshCopy();
   }
   await prune(image);
+
+  let convertedNow = false;
+  if (!onlineUpToDate) {
+    const prepared = await prepareOnline();
+    if (prepared && !isEmptyPlan(prepared.plan)) {
+      await fs.promises.rm(manifestFile, { force: true });
+      try {
+        copySize = await applyOnline(image, prepared);
+      } catch (err) {
+        if (isBusy(err)) {
+          throw err;
+        }
+        log(`Converting ${image} in place failed (${err instanceof Error ? err.message : String(err)}); recreating it`);
+        return freshCopy();
+      }
+      convertedNow = true;
+    }
+    onlineRecord = prepared?.record;
+    recordChanged = true;
+  }
 
   const patchInPlace = async (action: "replaced" | "repaired"): Promise<SdInstallResult> => {
     await fs.promises.rm(manifestFile, { force: true });
@@ -499,7 +672,7 @@ export async function installPluginOnSdCard(opts: SdInstallOptions): Promise<SdI
     log(`The plugin on ${image} does not match (${onCard ?? "missing"}); rewriting it`);
     return patchInPlace("repaired");
   }
-  return finish("unchanged");
+  return finish(convertedNow ? "converted" : "unchanged");
 }
 
 /**

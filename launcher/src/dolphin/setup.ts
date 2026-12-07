@@ -8,8 +8,12 @@ import { mkdir, readFile } from "node:fs/promises";
 import path from "path";
 import { fileExists } from "utils/file_exists";
 
+import { CustomBuildError } from "./install/custom_builds";
+import { DiskSpaceError } from "./install/disk_space";
 import { PPlusVersionError } from "./install/pplus_versions";
 import {
+  ipc_addProjectPlusBuild,
+  ipc_cancelProjectPlusBuildImport,
   ipc_cancelRender,
   ipc_cancelRoomLaunch,
   ipc_checkPlayKeyExists,
@@ -21,6 +25,7 @@ import {
   ipc_getChatKey,
   ipc_getDolphinPaths,
   ipc_getPPlusVersions,
+  ipc_getProjectPlusBuilds,
   ipc_getRenderJobs,
   ipc_hardResetDolphin,
   ipc_installRosetta,
@@ -33,8 +38,11 @@ import {
   ipc_prepareRoomLaunch,
   ipc_removePlayKeyFile,
   ipc_removePPlusRelease,
+  ipc_removeProjectPlusBuild,
+  ipc_renameProjectPlusBuild,
   ipc_renderHighlights,
   ipc_replaceProjectPlusCard,
+  ipc_setActiveProjectPlusBuild,
   ipc_setChatKey,
   ipc_setPlaybackOverlay,
   ipc_softResetDolphin,
@@ -54,6 +62,8 @@ const roomDetails = (ruleset?: string, isPrivate?: boolean) => {
   const parts = [ruleset ? `ruleset ${ruleset}` : "", isPrivate ? "private" : ""].filter(Boolean);
   return parts.length > 0 ? ` (${parts.join(", ")})` : "";
 };
+
+const BUILD_IMPORT_PROGRESS_MS = 100;
 
 export default function setupDolphinIpc({ dolphinManager }: { dolphinManager: DolphinManager }) {
   dolphinManager.events.subscribe((event) => {
@@ -291,6 +301,55 @@ export default function setupDolphinIpc({ dolphinManager }: { dolphinManager: Do
 
   ipc_removePPlusRelease.main!.handle(async ({ release }) => {
     await dolphinManager.removePPlusRelease(release);
+    return { success: true };
+  });
+
+  ipc_getProjectPlusBuilds.main!.handle(async () => {
+    return await dolphinManager.projectPlusBuilds();
+  });
+
+  ipc_addProjectPlusBuild.main!.handle(async ({ source }) => {
+    try {
+      // A folder reports after each of its thousands of files: the page gets ten a second, and the last.
+      let sentAt = 0;
+      const build = await dolphinManager.addProjectPlusBuild(source, ({ phase, current, total }) => {
+        const now = Date.now();
+        if (current < total && now - sentAt < BUILD_IMPORT_PROGRESS_MS) {
+          return;
+        }
+        sentAt = now;
+        void ipc_dolphinEvent
+          .main!.trigger({ type: DolphinEventType.PPLUS_BUILD_IMPORT_PROGRESS, phase, current, total })
+          .catch(log.error);
+      });
+      return { ok: true as const, build };
+    } catch (err) {
+      // A refusal says what is wrong with what the player picked: shown as it is.
+      const code = err instanceof CustomBuildError ? err.code : err instanceof DiskSpaceError ? "disk-space" : "error";
+      if (code === "error") {
+        log.error(err);
+      }
+      return { ok: false as const, code, message: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipc_cancelProjectPlusBuildImport.main!.handle(async () => {
+    dolphinManager.cancelProjectPlusBuildImport();
+    return { success: true };
+  });
+
+  ipc_renameProjectPlusBuild.main!.handle(async ({ id, name }) => {
+    await dolphinManager.renameProjectPlusBuild(id, name);
+    return { success: true };
+  });
+
+  ipc_removeProjectPlusBuild.main!.handle(async ({ id }) => {
+    await dolphinManager.removeProjectPlusBuild(id);
+    return { success: true };
+  });
+
+  ipc_setActiveProjectPlusBuild.main!.handle(async ({ id }) => {
+    await dolphinManager.setActiveProjectPlusBuild(id);
     return { success: true };
   });
 

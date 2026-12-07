@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { readTestMode, TestModeError } from "./test_mode";
+import { openDialogAnswer, readTestMode, TestModeError } from "./test_mode";
 
 describe("readTestMode", () => {
   const env = {
@@ -18,6 +18,7 @@ describe("readTestMode", () => {
       harnessPort: 50001,
       dolphinExtraArgs: ["-v", "D3D11"],
       pplusRelease: null,
+      openDialogFile: null,
     });
     expect(readTestMode(env, true)).toMatchObject({
       active: false,
@@ -38,6 +39,7 @@ describe("readTestMode", () => {
       harnessPort: null,
       dolphinExtraArgs: [],
       pplusRelease: null,
+      openDialogFile: null,
     });
   });
 
@@ -58,5 +60,13 @@ describe("readTestMode", () => {
     expect(() => readTestMode({ PPO_DOLPHIN_EXTRA_ARGS: "[1]" }, false)).toThrow(/JSON array/);
     // ignored (not parsed) when inactive
     expect(readTestMode({ PPO_HARNESS_PORT: "abc" }, true).active).toBe(false);
+  });
+
+  it("answers open dialogs from a file in test mode only", () => {
+    expect(readTestMode({ PPO_OPEN_DIALOG_FILE: " /tmp/pick.txt " }, false).openDialogFile).toBe("/tmp/pick.txt");
+    expect(readTestMode({ PPO_OPEN_DIALOG_FILE: "/tmp/pick.txt" }, true).openDialogFile).toBeNull();
+    expect(openDialogAnswer("/builds/My Build\n")).toEqual({ canceled: false, filePaths: ["/builds/My Build"] });
+    expect(openDialogAnswer("  ")).toEqual({ canceled: true, filePaths: [] });
+    expect(openDialogAnswer(null)).toEqual({ canceled: true, filePaths: [] });
   });
 });

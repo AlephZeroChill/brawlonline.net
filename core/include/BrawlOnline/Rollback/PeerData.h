@@ -385,6 +385,34 @@ std::vector<std::string> SetupKeyDiff(const std::vector<u8>& mine, const std::ve
 // each player's handicap), the hazard bit and the item switch. nullopt for a shorter key.
 std::optional<size_t> SetupKeyCodeMenuAt(const std::vector<u8>& key);
 
+// A setup key with each player's costume left out (zero). The costume in the key is the file the
+// player's costume number loads on that machine, and a card with more costumes than another's, or
+// other files under the same numbers, loads another one: a skin is each machine's own picture of
+// the same fighter (two matches with one machine's Fox drawn from another model file compared
+// 5,578 and 3,354 frames without a difference). Unchanged when the key is too short.
+std::vector<u8> SetupKeyWithoutCostumes(std::vector<u8> key);
+
+// Two machines on different builds of the game (a tournament build against P+'s own): what in
+// their setups does not agree, one line per thing, at most `max_lines` and then a line saying how
+// many more; empty when they agree. `mine` / `theirs`: the setup keys; `mine_menu` /
+// `theirs_menu`: each machine's Code Menu value lines in its key's order, 8 bytes a line (the
+// XXH32 of the line's text, then the value its menu file gave it, both big-endian).
+//
+// Two builds' menus have other lines, in another order, so the keys' Code Menu values are not
+// compared byte by byte as between two machines of one build. They agree when
+// - everything before the Code Menu values is the same, and everything after them (a desync
+//   restart's restore, the special modes);
+// - a line both menus have (the same text; the n-th of that text on one is the n-th on the
+//   other, as each player's own lines repeat) holds the same value on both. Also when each
+//   holds what its own file gave it: a tournament build whose Hitlag Multiplier was 0.3333330
+//   against P+'s 1/3 lost sync with P+ in 3 matches of 5, and in none of 6 with P+'s value;
+// - a line only one menu has holds the value its file gave it (the other build has no such
+//   setting to differ in).
+// The answer is the same with the two machines swapped.
+std::vector<std::string> SetupBuildDiff(const std::vector<u8>& mine, const std::vector<u8>& mine_menu,
+                                        const std::vector<u8>& theirs,
+                                        const std::vector<u8>& theirs_menu, size_t max_lines = 16);
+
 // A replay's Code Menu value lines (docs/design/replays.md §6.1 step 7): what the barrier does with one
 // whose value differs from the recording's. The recorder's machine had the lines its plugin wrote
 // (an older plugin wrote other values: Autosave Replays ON before 2026-10-18).

@@ -26,6 +26,8 @@ export type PPlusBuild = {
 
 export const PPLUS_PROBE_PATH = "/Project+/NETPLAY.GCT";
 export const PPLUS_INFO_PATH = "/Project+/info.xml";
+/** The codeset P+'s Offline Launcher loads. A build made for the Wii has only this one. */
+export const PPLUS_OFFLINE_CODES_PATH = "/Project+/RSBE01.GCT";
 
 export const PPLUS_BUILDS: PPlusBuild[] = BUILDS;
 
@@ -60,20 +62,23 @@ export function compareVersions(a: string, b: string): number {
  * A card whose NETPLAY.GCT is a release's own is that release (the first of those that share it:
  * v3.1.5-2601 has v3.1.5's game files).
  * Any other NETPLAY.GCT is a player's own codes: refused only when info.xml says an older version
- * than `release`'s ("v3.1"), so a player's codes on the right release still play. A card that
- * cannot be read is left to the other checks (null).
+ * than `release`'s ("v3.1"), so a player's codes on the right release still play. So is a card
+ * without NETPLAY.GCT (a build made for the Wii, booted through the Offline Launcher: see
+ * projectPlusCardCodes). A card that cannot be read is left to the other checks (null).
  */
 export async function otherProjectPlusBuild(
   card: string,
   release: string,
   builds: PPlusBuild[] = PPLUS_BUILDS,
 ): Promise<string | null> {
-  let gct: Buffer;
+  let gct: Buffer | null = null;
   let info: Buffer | null = null;
   let image: FatImage | null = null;
   try {
     image = await FatImage.open(card);
-    gct = await image.readFile(PPLUS_PROBE_PATH);
+    if (await image.exists(PPLUS_PROBE_PATH)) {
+      gct = await image.readFile(PPLUS_PROBE_PATH);
+    }
     if (await image.exists(PPLUS_INFO_PATH)) {
       info = await image.readFile(PPLUS_INFO_PATH);
     }
@@ -82,11 +87,21 @@ export async function otherProjectPlusBuild(
   } finally {
     await image?.close();
   }
+  return otherProjectPlusBuildOf(gct, info, release, builds);
+}
+
+/** otherProjectPlusBuild for a card's two files as bytes (null: the card has none), wherever they are read from. */
+export function otherProjectPlusBuildOf(
+  gct: Buffer | null,
+  info: Buffer | null,
+  release: string,
+  builds: PPlusBuild[] = PPLUS_BUILDS,
+): string | null {
   const ours = builds.find((b) => b.release === release);
   if (!ours) {
     return null; // a release we have no fingerprint of (a test override): nothing to compare
   }
-  const hash = createHash("sha256").update(gct).digest("hex");
+  const hash = gct ? createHash("sha256").update(gct).digest("hex") : null;
   const same = builds.filter((b) => b.netplayGct === hash);
   if (same.some((b) => b.release === release)) {
     return null;
@@ -99,4 +114,29 @@ export async function otherProjectPlusBuild(
     return `v${infoVersion.replace(/^v/i, "")}`;
   }
   return null;
+}
+
+/**
+ * Which of P+'s launcher files boots `card`: the Netplay Launcher loads /Project+/NETPLAY.GCT, the
+ * Offline Launcher /Project+/RSBE01.GCT. A custom build made for the Wii (most tournament builds)
+ * ships only the second, which the Netplay Launcher cannot boot. `none`: the card has neither,
+ * so nothing boots it. Null: the card cannot be read (left to the other checks).
+ */
+export async function projectPlusCardCodes(card: string): Promise<"netplay" | "offline" | "none" | null> {
+  let image: FatImage | null = null;
+  try {
+    image = await FatImage.open(card);
+    const has = async (file: string) => {
+      const entry = await image!.stat(file);
+      return entry !== null && !entry.isDirectory && entry.size > 0;
+    };
+    if (await has(PPLUS_PROBE_PATH)) {
+      return "netplay";
+    }
+    return (await has(PPLUS_OFFLINE_CODES_PATH)) ? "offline" : "none";
+  } catch {
+    return null;
+  } finally {
+    await image?.close();
+  }
 }

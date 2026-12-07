@@ -15,6 +15,8 @@ import type {
   PlayKey,
   PPlusPrepareResult,
   PPlusVersionInfo,
+  ProjectPlusBuildAddResult,
+  ProjectPlusBuildsState,
   RenderJobInfo,
   RenderRequest,
   RenderResult,
@@ -171,6 +173,36 @@ class MockDolphinClient implements DolphinService {
 
   @delayAndMaybeError(SHOULD_ERROR)
   async removePPlusRelease(_release: string): Promise<void> {
+    return;
+  }
+
+  @delayAndMaybeError(SHOULD_ERROR)
+  async getProjectPlusBuilds(): Promise<ProjectPlusBuildsState> {
+    return { release: "v3.2.1", ownSize: 2_097_152_000, active: null, builds: [] };
+  }
+
+  @delayAndMaybeError(SHOULD_ERROR)
+  async addProjectPlusBuild(_source: string): Promise<ProjectPlusBuildAddResult> {
+    return { ok: false, code: "error", message: "Not available in the mock." };
+  }
+
+  @delayAndMaybeError(SHOULD_ERROR)
+  async cancelProjectPlusBuildImport(): Promise<void> {
+    return;
+  }
+
+  @delayAndMaybeError(SHOULD_ERROR)
+  async renameProjectPlusBuild(_id: string, _name: string): Promise<void> {
+    return;
+  }
+
+  @delayAndMaybeError(SHOULD_ERROR)
+  async removeProjectPlusBuild(_id: string): Promise<void> {
+    return;
+  }
+
+  @delayAndMaybeError(SHOULD_ERROR)
+  async setActiveProjectPlusBuild(_id: string | null): Promise<void> {
     return;
   }
 

@@ -15,7 +15,7 @@ import { randomUUID } from "crypto";
 import type { MessageBoxOptions } from "electron";
 import { app, BrowserWindow, dialog } from "electron";
 import electronLog from "electron-log";
-import { existsSync } from "fs";
+import fs, { existsSync } from "fs";
 import { mkdir, readdir, rename, rmdir, writeFile } from "fs/promises";
 import { Observable, Subject } from "observable-fns";
 import path from "path";
@@ -34,6 +34,8 @@ import type { EmissaryFallback, EmissaryJob } from "./emissary/types";
 import { clearInputDelayRequest, writeInputDelayRequest } from "./input_delay_handoff";
 import { brawlSaveDir, ensureBrawlSave, isUsableBrawlSave, listBrawlSaveFiles } from "./install/brawl_save";
 import { bundledDolphinSource, installBundledDolphin } from "./install/bundled_dolphin";
+import type { CustomBuild, CustomBuildProgress, PlayCard } from "./install/custom_builds";
+import { CustomBuilds, customBuildStatus, playCard } from "./install/custom_builds";
 import { asDiskSpaceError, DiskSpaceError, isDiskFull } from "./install/disk_space";
 import { fetchLatestVersion } from "./install/fetch_latest_version";
 import { LocalDolphinInstallation } from "./install/local_installation";
@@ -56,6 +58,8 @@ import {
   moveGameFiles,
   removeGameFiles,
 } from "./install/move_game_files";
+import type { StockFile } from "./install/online_card";
+import { OnlineCardError, PPLUS_ONLINE_REFERENCE } from "./install/online_card";
 import type { DolphinPathEnv } from "./install/paths";
 import {
   defaultDolphinExecutable,
@@ -67,8 +71,9 @@ import {
   netplayFolder,
   patchedSdCardFolder,
   projectPlusStoreFolder,
+  stockCardOverride,
 } from "./install/paths";
-import { otherProjectPlusBuild } from "./install/pplus_builds";
+import { otherProjectPlusBuild, projectPlusCardCodes } from "./install/pplus_builds";
 import type { PPlusProgress, PPlusRelease, PPlusTarget } from "./install/pplus_release";
 import {
   ensureNetplaySave,
@@ -77,6 +82,7 @@ import {
   NETPLAY_SAVE_DIR,
   netplaySaveStore,
   PPLUS_RELEASE,
+  sdCardPath,
   setAsideProjectPlusCard,
 } from "./install/pplus_release";
 import type { PPlusVersionState, PrepareProgress } from "./install/pplus_versions";
@@ -87,6 +93,7 @@ import {
   PPlusVersions,
 } from "./install/pplus_versions";
 import { installPluginOnSdCard, loadPlugin, SdCardInUseError } from "./install/sd_card";
+import { findOrGetStockCard } from "./install/stock_card";
 import { DolphinInstance, MacOsRosettaRequiredError, PlaybackDolphinInstance } from "./instance";
 import { findModTextures } from "./mods/mod_textures";
 import type { ModsRoomArg } from "./mods/mods_args";
@@ -116,6 +123,8 @@ import type {
   NetplayLaunchResult,
   PlaybackMark,
   PlaybackOverlayFile,
+  ProjectPlusBuildInfo,
+  ProjectPlusBuildsState,
   ReplayCommunication,
   ReplayPlaybackStatus,
   ReplayPlayChoice,
@@ -204,6 +213,9 @@ export class DolphinManager {
    * every time.
    */
   private sdCardStarts = new Mutex();
+  /** The open netplay Dolphin plays a custom build: its card is not the one replays share. */
+  private netplayPlaysBuild = false;
+  private buildImport: AbortController | null = null;
   events = Observable.from(this.eventSubject);
 
   constructor(private settingsManager: SettingsManager) {}
@@ -789,7 +801,9 @@ export class DolphinManager {
         }
       }
       // A Play Dolphin (a game, a queue, a room) may have the card open: spectating then shares it.
-      const inUse = this.netplayDolphinInstance != null || this.playbackDolphinInstances.size > 0;
+      // (Unless that Dolphin plays a custom build, whose copy is another file.)
+      const inUse =
+        (this.netplayDolphinInstance != null && !this.netplayPlaysBuild) || this.playbackDolphinInstances.size > 0;
       const sdCardImage = await this._withProgress(DolphinLaunchType.PLAYBACK, "prepareSdCard", (onProgress) =>
         release
           ? this._releaseCard(netplayInstallation, release, onProgress)
@@ -807,7 +821,10 @@ export class DolphinManager {
       const params = buildPlaybackDolphinArgs({
         userArgs: playbackInstallation.userArgs(),
         sdCardImage,
-        bootFile: netplayInstallation.netplayLauncherDol,
+        // Another release's card is made with that release's own netplay codes on it.
+        bootFile: release
+          ? netplayInstallation.netplayLauncherDol
+          : await this._projectPlusBootFile(netplayInstallation),
         textures,
         testMode: readTestMode(process.env, app.isPackaged),
       });
@@ -976,6 +993,8 @@ export class DolphinManager {
     await this._updateDolphinSettings(DolphinLaunchType.NETPLAY);
 
     const testMode = readTestMode(process.env, app.isPackaged);
+    // The card Play starts: the launcher's own, or the custom build picked in Settings.
+    const play = await this._playCard(netplayInstallation);
     let bootFile: string | null = null;
     if (launchGameOnPlay) {
       // Boot P+ the way P+ does: its netplay launcher DOL applies the codeset from the
@@ -998,7 +1017,15 @@ export class DolphinManager {
       await netplayInstallation.assertProjectPlusFiles();
       // Players on different Project+ releases desync at once (bug report #74).
       const release = this._pplusRelease().version;
-      const other = await otherProjectPlusBuild(netplayInstallation.sdCardImage, release);
+      const other = await otherProjectPlusBuild(play.card, release);
+      if (other && play.build) {
+        // (An import refuses such a build; this one's card changed since.) The launcher's own card
+        // is not what is wrong, so replacing it is not offered.
+        throw new Error(
+          `The build "${play.build.name}" is made for Project+ ${other}, and Brawl Online plays Project+ ${release}. ` +
+            `Pick another build in Settings > Dolphin.`,
+        );
+      }
       if (other) {
         log.warn(`Not starting the game: the SD card is on Project+ ${other}, not ${release}`);
         return { status: "wrongPPlusBuild", cardRelease: other, release };
@@ -1007,7 +1034,7 @@ export class DolphinManager {
       await ensureNetplaySave(storeDir, netplayInstallation.userFolder);
       await this._ensureBrawlSave(netplayInstallation, storeDir);
       await netplayInstallation.setDefaultIso(isoPath);
-      bootFile = netplayInstallation.netplayLauncherDol;
+      bootFile = await this._projectPlusBootFile(netplayInstallation, play.card);
     } else {
       // Dolphin opens without a game and the player boots P+ from it: a Brawl save without its
       // banner.bin is still replaced, which Brawl otherwise answers at every boot with "not enough
@@ -1017,11 +1044,13 @@ export class DolphinManager {
       await ensureNetplaySave(storeDir, netplayInstallation.userFolder).catch(() => false);
       await this._ensureBrawlSave(netplayInstallation, storeDir, true);
     }
-    // A playback Dolphin (a replay, a spectated game) may have the card open.
-    const inUse = this.playbackDolphinInstances.size > 0;
+    // A playback Dolphin (a replay, a spectated game) may have the card open. Not a custom
+    // build's: replays play on the launcher's own card, which has its own copy.
+    const inUse = !play.build && this.playbackDolphinInstances.size > 0;
     const sdCardImage = await this._withProgress(DolphinLaunchType.NETPLAY, "prepareSdCard", (onProgress) =>
-      this._installOnlinePlugin(netplayInstallation, launchGameOnPlay, inUse, onProgress),
+      this._installOnlinePlugin(netplayInstallation, launchGameOnPlay, inUse, onProgress, play),
     );
+    this.netplayPlaysBuild = play.build != null;
     // "Play Project+ with: EmissaryRecomp": the same card, save and codes, in the recomp instead.
     // When it can't play (not installed, no game files, its update failed, a release that can't
     // play online), Dolphin plays and the player is told why (emissaryFallback).
@@ -2278,10 +2307,204 @@ export class DolphinManager {
     await this.pplusVersions().remove(release);
   }
 
+  /** The player's custom builds of Project+ (custom_builds.ts), in `<netplay>/pplus/builds`. */
+  customBuilds(): CustomBuilds {
+    return new CustomBuilds(path.join(projectPlusStoreFolder(this.netplayFolder()), "builds"));
+  }
+
+  /**
+   * The card Play starts and where its online copy goes (custom_builds.ts playCard). An active
+   * build that is gone (its folder deleted by hand) makes the launcher's own active again.
+   */
+  private async _playCard(installation: LocalDolphinInstallation, active?: string | null): Promise<PlayCard> {
+    const env = this._pathEnv();
+    const template = defaultUserTemplate(env);
+    const wanted = active === undefined ? this.settingsManager.get().settings.activeProjectPlusBuild : active;
+    const play = await playCard({
+      active: wanted,
+      builds: this.customBuilds(),
+      ownCard: installation.sdCardImage,
+      onlineCopyDir: patchedSdCardFolder(env.netplayFolder),
+      stockOverride: stockCardOverride(env),
+      templateCard: template ? sdCardPath(template) : null,
+    });
+    if (wanted && !play.build && active === undefined) {
+      log.warn(`The active Project+ build ${wanted} is gone: back to the launcher's own`);
+      await this.settingsManager.updateSetting("activeProjectPlusBuild", null);
+    }
+    return play;
+  }
+
+  /** The builds as Settings lists them: the launcher's own release, the custom ones, which is active. */
+  async projectPlusBuilds(): Promise<ProjectPlusBuildsState> {
+    const release = this._pplusRelease().version;
+    const builds = await this.customBuilds().list();
+    const active = this.settingsManager.get().settings.activeProjectPlusBuild;
+    const ownSize = await fs.promises
+      .stat(this.getInstallation(DolphinLaunchType.NETPLAY).sdCardImage)
+      .then((s) => s.size)
+      .catch(() => null);
+    return {
+      release,
+      ownSize,
+      active: builds.some((b) => b.id === active) ? active : null,
+      builds: builds.map((b) => this._buildInfo(b, release)),
+    };
+  }
+
+  private _buildInfo(build: CustomBuild, release: string): ProjectPlusBuildInfo {
+    return {
+      id: build.id,
+      name: build.name,
+      size: build.size,
+      sourceKind: build.source.kind,
+      ...customBuildStatus(build, release),
+    };
+  }
+
+  /** Switching or removing a build changes the card under a running game or replay: refused while one is open. */
+  private _assertNoDolphinForBuilds(): void {
+    if (this.netplayDolphinInstance != null || this.playbackDolphinInstances.size > 0 || this.isEmissaryRunning()) {
+      throw new Error("Close the game and any replay first: the Project+ build cannot be changed while one is open.");
+    }
+  }
+
+  /**
+   * Imports a custom build from a folder, a zip or an SD card image (only read) and returns it.
+   * One import at a time; cancelProjectPlusBuildImport stops it and leaves nothing.
+   */
+  async addProjectPlusBuild(
+    source: string,
+    onProgress?: (progress: CustomBuildProgress) => void,
+  ): Promise<ProjectPlusBuildInfo> {
+    if (this.buildImport) {
+      throw new Error("A build is being added already.");
+    }
+    this._assertNotMoving();
+    const release = this._pplusRelease().version;
+    this.buildImport = new AbortController();
+    try {
+      const build = await this.customBuilds().add({ source, release, onProgress, signal: this.buildImport.signal });
+      log.info(
+        `Added the Project+ build "${build.name}" (${build.id}, ${build.size} bytes) from a ${build.source.kind}`,
+      );
+      return this._buildInfo(build, release);
+    } finally {
+      this.buildImport = null;
+    }
+  }
+
+  cancelProjectPlusBuildImport(): void {
+    this.buildImport?.abort();
+  }
+
+  async renameProjectPlusBuild(id: string, name: string): Promise<void> {
+    await this.customBuilds().rename(id, name);
+  }
+
+  /** Makes a custom build (or with null the launcher's own Project+) the one Play starts. */
+  async setActiveProjectPlusBuild(id: string | null): Promise<void> {
+    this._assertNoDolphinForBuilds();
+    if (id !== null && !(await this.customBuilds().get(id))) {
+      throw new Error("That build is no longer there.");
+    }
+    await this.settingsManager.updateSetting("activeProjectPlusBuild", id);
+  }
+
+  /** Deletes a custom build and its online copy; the launcher's own becomes active if it was the active one. */
+  async removeProjectPlusBuild(id: string): Promise<void> {
+    this._assertNoDolphinForBuilds();
+    await this.sdCardStarts.runExclusive(async () => {
+      const installation = this.getInstallation(DolphinLaunchType.NETPLAY);
+      const play = await this._playCard(installation, id);
+      if (this.settingsManager.get().settings.activeProjectPlusBuild === id) {
+        await this.settingsManager.updateSetting("activeProjectPlusBuild", null);
+      }
+      // The online copy is of one build at a time: it goes when it is this build's.
+      if (play.build) {
+        const manifest = await fs.promises
+          .readFile(path.join(play.outputDir, "manifest.json"), "utf8")
+          .then((text) => JSON.parse(text) as { source?: { path?: string } })
+          .catch(() => null);
+        if (!manifest || manifest.source?.path === path.resolve(play.card)) {
+          await fs.promises.rm(play.outputDir, { recursive: true, force: true });
+        }
+      }
+      await this.customBuilds().remove(id);
+    });
+  }
+
+  /**
+   * The launcher file of P+'s that boots the player's card: the Netplay Launcher (it applies
+   * /Project+/NETPLAY.GCT, then boots the default ISO), or for a custom build made for the Wii,
+   * which has no netplay codes, the Offline Launcher (/Project+/RSBE01.GCT). Both come with P+'s
+   * release. Our plugin is loaded from the card either way.
+   */
+  private async _projectPlusBootFile(
+    installation: LocalDolphinInstallation,
+    card = installation.sdCardImage,
+  ): Promise<string> {
+    const codes = await projectPlusCardCodes(card);
+    if (codes === "none") {
+      throw new Error(
+        "The Project+ SD card has no codes on it: neither /Project+/NETPLAY.GCT nor /Project+/RSBE01.GCT. " +
+          "The game cannot start from this card. Use the build's complete SD card, or Project+'s own.",
+      );
+    }
+    if (codes !== "offline") {
+      return installation.netplayLauncherDol;
+    }
+    const offlineDol = path.join(installation.userFolder, "Launcher", PPLUS_OFFLINE_LAUNCHER_DOL);
+    if (!(await fileExists(offlineDol))) {
+      throw new Error(
+        `The SD card is a build without netplay codes (/Project+/NETPLAY.GCT), which starts through ` +
+          `Project+'s Offline Launcher, and ${offlineDol} is missing. Restart the launcher to download it again.`,
+      );
+    }
+    log.info("The SD card has no NETPLAY.GCT: booting it through Project+'s Offline Launcher (RSBE01.GCT)");
+    return offlineDol;
+  }
+
+  /**
+   * A card of the launcher's Project+ release as it ships, with `files` on it, for a custom
+   * build's conversion (stock_card.ts): only read. That is the launcher's own card, now that a
+   * custom build is imported next to it instead of replacing it (`candidates`, custom_builds.ts
+   * playCard). The download of the release, once, with its progress on the Play button, is left
+   * for the player whose own card is itself not Project+'s: one who replaced the file by hand
+   * before builds could be added in Settings.
+   */
+  private async _stockCardForOnlinePlay(files: StockFile[], candidates: string[]): Promise<string> {
+    // The button changes with the first progress report, and is ready again when this ends: the
+    // card's copy that follows may report nothing (a clone).
+    let started = false;
+    try {
+      return await findOrGetStockCard({
+        files,
+        candidates,
+        storeDir: projectPlusStoreFolder(this.netplayFolder()),
+        release: this._pplusRelease(),
+        onProgress: ({ phase, current, total }) => {
+          if (!started) {
+            started = true;
+            this._onStart(DolphinLaunchType.NETPLAY);
+          }
+          this._onProgress(DolphinLaunchType.NETPLAY, current, total, PPLUS_PHASES[phase]);
+        },
+        log: (message) => log.info(message),
+      });
+    } finally {
+      if (started) {
+        this._onComplete(DolphinLaunchType.NETPLAY, this._cachedVersion(DolphinLaunchType.NETPLAY));
+      }
+    }
+  }
+
   /**
    * Puts our game plugin on a launcher-managed copy of the user's P+ SD card
    * (`<userData>/netplay/pponline-sd/sd.raw`) and returns its path for Dolphin. The user's
-   * card (`<User>/Wii/sd.raw`) and the User template are never written. Without a card,
+   * card (`<User>/Wii/sd.raw`) and the User template are never written. A custom build's copy is
+   * also made the card it plays online with (online_card.ts): Project+'s stage layouts and Code
+   * Menu values. Without a card,
    * nothing is installed unless Play boots the game (`required`), which then fails. While another
    * of our Dolphins runs (`inUse`), the copy it booted is shared as it is and never written.
    */
@@ -2290,8 +2513,11 @@ export class DolphinManager {
     required: boolean,
     inUse: boolean,
     onProgress?: (current: number, total: number) => void,
+    playing?: PlayCard,
   ): Promise<string | null> {
-    const sourceImage = installation.sdCardImage;
+    // Replays and spectating pass no card: they stay on the launcher's own.
+    const play = playing ?? (await this._playCard(installation, null));
+    const sourceImage = play.card;
     if (!required && !(await fileExists(sourceImage))) {
       return null;
     }
@@ -2301,12 +2527,21 @@ export class DolphinManager {
       const plugin = await loadPlugin(defaultPluginLocation({ ...env, resourcesPath: process.resourcesPath }));
       const result = await installPluginOnSdCard({
         sourceImage,
-        outputDir: patchedSdCardFolder(env.netplayFolder),
+        outputDir: play.outputDir,
         plugin,
-        protectedPaths: template ? [template] : [],
+        // The launcher's own card and every build's image are only ever read.
+        protectedPaths: [...(template ? [template] : []), installation.sdCardImage, this.customBuilds().root],
         log: (message) => log.info(message),
         onProgress,
         inUse,
+        // The reference is of the pinned release: a test's own release has none.
+        online:
+          this._pplusRelease().version === PPLUS_ONLINE_REFERENCE.release
+            ? {
+                reference: PPLUS_ONLINE_REFERENCE,
+                stockCard: (files) => this._stockCardForOnlinePlay(files, play.stockCards),
+              }
+            : undefined,
       });
       log.info(`Online plugin ${plugin.sha256.slice(0, 12)} on ${result.image}: ${result.action}`);
       return result.image;
@@ -2320,6 +2555,10 @@ export class DolphinManager {
       if (code === "EBUSY" || code === "EPERM") {
         // Windows: a Dolphin started before a launcher update still has the card open
         throw new Error("Another Dolphin is using the game files. Close it, then try again.");
+      }
+      if (err instanceof OnlineCardError) {
+        // Says what is wrong with the card by itself.
+        throw err;
       }
       throw new Error(
         `Could not install the online game plugin on the Project+ SD card: ${

@@ -4,6 +4,8 @@ import type { ChatKeyPress } from "@common/chat_key";
 import type { HighlightListView, HighlightPlayItem } from "@replays/highlights/types";
 
 import {
+  ipc_addProjectPlusBuild,
+  ipc_cancelProjectPlusBuildImport,
   ipc_cancelRender,
   ipc_cancelRoomLaunch,
   ipc_checkPlayKeyExists,
@@ -15,6 +17,7 @@ import {
   ipc_getChatKey,
   ipc_getDolphinPaths,
   ipc_getPPlusVersions,
+  ipc_getProjectPlusBuilds,
   ipc_getRenderJobs,
   ipc_hardResetDolphin,
   ipc_installRosetta,
@@ -27,8 +30,11 @@ import {
   ipc_prepareRoomLaunch,
   ipc_removePlayKeyFile,
   ipc_removePPlusRelease,
+  ipc_removeProjectPlusBuild,
+  ipc_renameProjectPlusBuild,
   ipc_renderHighlights,
   ipc_replaceProjectPlusCard,
+  ipc_setActiveProjectPlusBuild,
   ipc_setChatKey,
   ipc_setPlaybackOverlay,
   ipc_softResetDolphin,
@@ -133,6 +139,26 @@ const dolphinApi: DolphinService = {
   },
   async removePPlusRelease(release: string) {
     await ipc_removePPlusRelease.renderer!.trigger({ release });
+  },
+  async getProjectPlusBuilds() {
+    const { result } = await ipc_getProjectPlusBuilds.renderer!.trigger({});
+    return result;
+  },
+  async addProjectPlusBuild(source: string) {
+    const { result } = await ipc_addProjectPlusBuild.renderer!.trigger({ source });
+    return result;
+  },
+  async cancelProjectPlusBuildImport() {
+    await ipc_cancelProjectPlusBuildImport.renderer!.trigger({});
+  },
+  async renameProjectPlusBuild(id: string, name: string) {
+    await ipc_renameProjectPlusBuild.renderer!.trigger({ id, name });
+  },
+  async removeProjectPlusBuild(id: string) {
+    await ipc_removeProjectPlusBuild.renderer!.trigger({ id });
+  },
+  async setActiveProjectPlusBuild(id: string | null) {
+    await ipc_setActiveProjectPlusBuild.renderer!.trigger({ id });
   },
   async launchNetplayDolphin(opts?: { bootGame?: boolean }) {
     const { result } = await ipc_launchNetplayDolphin.renderer!.trigger({ bootGame: opts?.bootGame });

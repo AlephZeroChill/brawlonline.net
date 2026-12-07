@@ -8,6 +8,9 @@
 //   PPO_DOLPHIN_EXTRA_ARGS     JSON array of extra netplay Dolphin arguments
 //   PPO_PPLUS_RELEASE          JSON {version, url, size, sha256}: the P+ release zip to install instead
 //                              of the pinned one (a small zip served from localhost)
+//   PPO_OPEN_DIALOG_FILE       a text file that answers the "open file or folder" dialogs: its content is
+//                              the path picked (empty or missing: cancelled). No test can drive the
+//                              system's own dialog.
 //
 // On macOS, test mode also runs with Chromium's use-mock-keychain (main.ts): no keychain prompts
 // for a staging build's new ad hoc signature, and the real install's keychain item is left alone.
@@ -23,6 +26,8 @@ export type TestModeOptions = {
   dolphinExtraArgs: string[];
   /** Replaces the pinned P+ release (`PPLUS_RELEASE` in pplus_release.ts). */
   pplusRelease: { version: string; url: string; size: number; sha256: string } | null;
+  /** A file whose content is what an open dialog answers, instead of the system's dialog being shown. */
+  openDialogFile: string | null;
 };
 
 export const INACTIVE_TEST_MODE: TestModeOptions = {
@@ -32,6 +37,7 @@ export const INACTIVE_TEST_MODE: TestModeOptions = {
   harnessPort: null,
   dolphinExtraArgs: [],
   pplusRelease: null,
+  openDialogFile: null,
 };
 
 export class TestModeError extends Error {}
@@ -104,5 +110,12 @@ export function readTestMode(env: Record<string, string | undefined>, isPackaged
     harnessPort: port(env, "PPO_HARNESS_PORT"),
     dolphinExtraArgs,
     pplusRelease,
+    openDialogFile: value(env, "PPO_OPEN_DIALOG_FILE"),
   };
+}
+
+/** What an open dialog answers from the text of `PPO_OPEN_DIALOG_FILE` (null: the file is not there). */
+export function openDialogAnswer(text: string | null): { canceled: boolean; filePaths: string[] } {
+  const picked = (text ?? "").trim();
+  return picked === "" ? { canceled: true, filePaths: [] } : { canceled: false, filePaths: [picked] };
 }

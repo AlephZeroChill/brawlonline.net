@@ -87,6 +87,16 @@ export function defaultUserTemplate(ctx: DolphinPathEnv): string | null {
   return null;
 }
 
+/**
+ * Development and tests only: `PPO_PPLUS_STOCK_CARD`, a card of the Project+ release as it ships,
+ * for a custom build's conversion (online_card.ts) when the User template's own card is the
+ * custom build. Otherwise the launcher downloads the release for it (manager.ts).
+ */
+export function stockCardOverride(ctx: Pick<DolphinPathEnv, "env">): string | null {
+  const fromEnv = ctx.env.PPO_PPLUS_STOCK_CARD;
+  return fromEnv && fromEnv.trim() !== "" ? fromEnv.trim() : null;
+}
+
 /** Our game plugin's file name; P+'s Syriinge loads every `/Project+/pf/plugins/*.rel`. */
 export const PLUGIN_FILE_NAME = "PPOnline.rel";
 /** Where the plugin goes on the P+ SD card (see docs/game-code.md section 2). */

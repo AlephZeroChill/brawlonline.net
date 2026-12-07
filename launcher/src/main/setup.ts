@@ -1,4 +1,5 @@
 import type { AccountsManager } from "@accounts/accounts_manager";
+import { openDialogAnswer, readTestMode } from "@common/test_mode";
 import { IsoValidity } from "@common/types";
 import { EMISSARY_FOLDER, EMISSARY_PLAYBACK_FOLDER } from "@dolphin/emissary/emissary";
 import { patchedSdCardFolder } from "@dolphin/install/paths";
@@ -11,6 +12,7 @@ import { app, dialog, ipcMain, nativeImage, shell } from "electron";
 import electronLog from "electron-log";
 import type { ProgressInfo, UpdateInfo } from "electron-updater";
 import { autoUpdater } from "electron-updater";
+import fs from "fs";
 import os from "os";
 import path from "path";
 
@@ -190,6 +192,11 @@ export default function setupMainIpc({
   });
 
   ipc_showOpenDialog.main!.handle(async (options) => {
+    // A test answers the dialog from a file (PPO_OPEN_DIALOG_FILE): nothing can drive the system's own.
+    const answerFile = readTestMode(process.env, app.isPackaged).openDialogFile;
+    if (answerFile) {
+      return openDialogAnswer(await fs.promises.readFile(answerFile, "utf8").catch(() => null));
+    }
     const { canceled, filePaths } = await dialog.showOpenDialog(options);
     return { canceled, filePaths };
   });
