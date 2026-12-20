@@ -285,6 +285,13 @@ def test_presets_achieve_nominal_distribution(name):
     r = run_bench(prof, seconds=6, rate_hz=60, seed="presets")
     rtt = r.summary()["rtt_ms"]
     nominal = p.up.latency_ms + p.down.latency_ms
+    if p.up.jitter_dist == "pareto" or p.down.jitter_dist == "pareto":
+        # One-sided Lomax(alpha=3) adds mean +jitter_ms per direction (heavy-tailed).
+        expected_mean = nominal + p.up.jitter_ms + p.down.jitter_ms
+        sigma = math.hypot(p.up.jitter_ms, p.down.jitter_ms) * math.sqrt(3.0)
+        assert rtt["min"] >= nominal - 1.0, rtt
+        assert rtt["mean"] == pytest.approx(expected_mean, abs=0.5 * sigma + 2.5), rtt
+        return
     sigma = math.hypot(p.up.jitter_ms, p.down.jitter_ms)
     assert rtt["p50"] == pytest.approx(nominal, abs=0.2 * sigma + 1.5), rtt
     if sigma:

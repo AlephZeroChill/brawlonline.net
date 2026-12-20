@@ -56,6 +56,7 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
 import dataclasses
 import heapq
@@ -115,6 +116,88 @@ class GilbertElliott:
 
 
 @dataclass(frozen=True)
+class ContinuousBurst:
+    """Continuous-time two-state outage/fade model (packet-rate invariant).
+
+    Unlike per-packet ``GilbertElliott``, bad intervals evolve strictly in wall-clock
+    milliseconds from an alternating renewal process (exponential good/bad durations),
+    so injecting extra duplicate packets never shortens an outage or shifts future fades.
+    """
+
+    rate: float              # stationary loss fraction in [0, loss_bad)
+    mean_bad_ms: float       # mean outage/fade duration in milliseconds
+    loss_good: float = 0.0
+    loss_bad: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.rate < self.loss_bad:
+            raise ValueError("rate must be in [0, loss_bad)")
+        if self.mean_bad_ms <= 0.0:
+            raise ValueError("mean_bad_ms must be > 0")
+
+    @property
+    def p_bad(self) -> float:
+        return self.rate / self.loss_bad
+
+    @property
+    def mean_good_ms(self) -> float:
+        pb = self.p_bad
+        return self.mean_bad_ms * (1.0 - pb) / pb if pb > 0.0 else float("inf")
+
+
+@dataclass(frozen=True)
+class LinkTrace:
+    """Packet-rate invariant replay of timestamped (t_ms, extra_delay_ms, dropped) samples."""
+
+    times_ms: tuple[float, ...]
+    delays_ms: tuple[float, ...]
+    drops: tuple[bool, ...]
+    duration_ms: float
+
+    @classmethod
+    def from_samples(cls, samples: Iterable[tuple[float, float, bool]],
+                     duration_ms: float | None = None) -> "LinkTrace":
+        ordered = sorted((float(t), float(d), bool(drop)) for t, d, drop in samples)
+        if not ordered:
+            raise ValueError("trace has no samples")
+        dur = float(duration_ms) if duration_ms is not None else max(ordered[-1][0] + 1.0, 1.0)
+        return cls(
+            times_ms=tuple(s[0] for s in ordered),
+            delays_ms=tuple(s[1] for s in ordered),
+            drops=tuple(s[2] for s in ordered),
+            duration_ms=dur,
+        )
+
+    @classmethod
+    def from_file(cls, path: str) -> "LinkTrace":
+        """Load CSV/TSV with columns ``t_ms,delay_ms,drop`` (optional header, ``#`` comments)."""
+        rows: list[tuple[float, float, bool]] = []
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in line.replace("\t", ",").split(",")]
+                if len(parts) < 2:
+                    continue
+                try:
+                    t_ms = float(parts[0])
+                    delay_ms = float(parts[1])
+                    drop = bool(int(parts[2])) if len(parts) >= 3 else False
+                except ValueError:
+                    continue  # header line
+                rows.append((t_ms, delay_ms, drop))
+        return cls.from_samples(rows)
+
+    def at(self, t_ms: float) -> tuple[float, bool]:
+        pos = t_ms % self.duration_ms
+        idx = bisect.bisect_right(self.times_ms, pos) - 1
+        if idx < 0:
+            idx = 0
+        return self.delays_ms[idx], self.drops[idx]
+
+
+@dataclass(frozen=True)
 class LinkProfile:
     """Impairments of one direction."""
 
@@ -124,6 +207,8 @@ class LinkProfile:
     jitter_corr_ms: float = 0.0        # 0 = independent samples
     loss: float = 0.0
     burst: GilbertElliott | None = None
+    ct_burst: ContinuousBurst | None = None
+    trace: LinkTrace | None = None
     duplicate: float = 0.0
     reorder: float = 0.0
     reorder_delay_ms: float = 0.0      # 0 = auto (max(2 * jitter, 10 ms))
@@ -160,6 +245,11 @@ class LinkProfile:
         if self.burst:
             parts.append(f"burst loss {self.burst.mean_loss:.2%} "
                          f"(mean burst {1 / self.burst.p_exit_bad:.1f})")
+        if self.ct_burst:
+            parts.append(f"ct-burst loss {self.ct_burst.rate:.2%} "
+                         f"(mean {self.ct_burst.mean_bad_ms:g}ms)")
+        if self.trace:
+            parts.append(f"trace ({len(self.trace.times_ms)} samples, {self.trace.duration_ms:g}ms)")
         if self.duplicate:
             parts.append(f"dup {self.duplicate:.2%}")
         if self.reorder:
@@ -283,6 +373,16 @@ PRESETS: dict[str, NetProfile] = {
     # Prod 2026-10-12, Peru to the US east coast: 92 ms on the control channel, 8-10 ms of jitter.
     "long_haul": NetProfile.from_rtt(92, 9, name="long_haul"),
     "awful": NetProfile.from_rtt(150, 50, loss=0.05, name="awful"),
+    # Packet-rate invariant continuous-time Wi-Fi/wired profiles for A/B testing redundancy schemes.
+    "wired_clean": NetProfile.from_rtt(60, 2, jitter_corr_ms=10, name="wired_clean"),
+    "wifi_loss": NetProfile.from_rtt(60, 6, loss=0.03, jitter_dist="pareto", jitter_corr_ms=20,
+                                     name="wifi_loss"),
+    "wifi_fade": NetProfile.from_rtt(50, 4, jitter_dist="pareto", jitter_corr_ms=15,
+                                     ct_burst=ContinuousBurst(rate=0.03, mean_bad_ms=4.0),
+                                     name="wifi_fade"),
+    "wifi_stall": NetProfile.from_rtt(60, 10, jitter_dist="pareto", jitter_corr_ms=30,
+                                      ct_burst=ContinuousBurst(rate=0.03, mean_bad_ms=35.0),
+                                      name="wifi_stall"),
 }
 
 
@@ -428,6 +528,12 @@ class LinkModel:
 
     def __init__(self, rng: random.Random):
         self.rng = rng
+        # Dedicated RNG for continuous-time outage intervals, seeded from rng's initial state
+        # without advancing rng (preserves UNIFORMS_PER_PACKET bit-for-bit).
+        self._ct_rng = random.Random(repr(rng.getstate()[1][:4]))
+        self._ct_epoch: float | None = None
+        self._ct_bad = False
+        self._ct_next_change_ms = 0.0
         self.ge_bad = False
         self.z = 0.0                 # OU state for correlated jitter
         self.last_arrival: float | None = None
@@ -435,6 +541,21 @@ class LinkModel:
         self.last_delivery = 0.0
         self.train_at: float | None = None  # the last large datagram's arrival
         self.train_len = 0
+
+    def _ct_is_bad(self, cb: ContinuousBurst, now: float) -> bool:
+        if cb.rate <= 0.0:
+            return False
+        if self._ct_epoch is None:
+            self._ct_epoch = now
+            self._ct_bad = self._ct_rng.random() < cb.p_bad
+            mean = cb.mean_bad_ms if self._ct_bad else cb.mean_good_ms
+            self._ct_next_change_ms = self._ct_rng.expovariate(1.0 / mean)
+        t_ms = max(0.0, (now - self._ct_epoch) * 1000.0)
+        while t_ms >= self._ct_next_change_ms:
+            self._ct_bad = not self._ct_bad
+            mean = cb.mean_bad_ms if self._ct_bad else cb.mean_good_ms
+            self._ct_next_change_ms += self._ct_rng.expovariate(1.0 / mean)
+        return self._ct_bad
 
     def _jitter(self, prof: LinkProfile, jitter_ms: float, u: float, now: float) -> float:
         if jitter_ms <= 0:
@@ -480,7 +601,7 @@ class LinkModel:
         jitter = self._jitter(prof, jitter_ms, u_jit, now)
         self.last_arrival = now
 
-        # Burst loss: advance the Markov chain once per packet.
+        # Burst loss: advance the Markov chain once per packet, or check continuous-time state.
         ge = prof.burst
         burst_drop = False
         if ge is not None:
@@ -491,6 +612,17 @@ class LinkModel:
                 self.ge_bad = True
             p = ge.loss_bad if self.ge_bad else ge.loss_good
             burst_drop = u_ge_loss < p
+        if not burst_drop and prof.ct_burst is not None:
+            bad = self._ct_is_bad(prof.ct_burst, now)
+            p = prof.ct_burst.loss_bad if bad else prof.ct_burst.loss_good
+            burst_drop = u_ge_loss < p
+
+        trace_drop = False
+        if prof.trace is not None:
+            if self._ct_epoch is None:
+                self._ct_epoch = now
+            tr_delay, trace_drop = prof.trace.at(max(0.0, (now - self._ct_epoch) * 1000.0))
+            latency_ms += tr_delay
 
         if prof.max_datagram and size > prof.max_datagram:
             return Decision([], "fragment")
@@ -504,6 +636,8 @@ class LinkModel:
             return Decision([], "loss")
         if burst_drop:
             return Decision([], "burst")
+        if trace_drop:
+            return Decision([], "trace")
         total_loss = 1.0 - (1.0 - prof.loss) * (1.0 - spike_loss)
         if u_loss < total_loss:
             return Decision([], "spike")

@@ -10,9 +10,11 @@ import pytest
 
 from ppharness.netsim import (
     PRESETS,
+    ContinuousBurst,
     GilbertElliott,
     LinkModel,
     LinkProfile,
+    LinkTrace,
     NetProfile,
     Spike,
     build_arg_parser,
@@ -337,3 +339,41 @@ def test_enet_datagrams_are_classified_by_channel() -> None:
     assert classify(dgram) == "upload"
     assert classify((5).to_bytes(2, "big") + ack) == "online"
     assert classify(b"garbage!") == "online"
+
+
+def test_continuous_burst_is_packet_rate_invariant() -> None:
+    """ContinuousBurst outage intervals evolve in wall-clock ms, so injecting extra packets
+    between 60 pps frames produces the exact same drop verdict on every 60 pps timestamp."""
+    prof = LinkProfile(ct_burst=ContinuousBurst(rate=0.05, mean_bad_ms=10.0))
+    m_60 = LinkModel(random.Random("ct-seed"))
+    m_240 = LinkModel(random.Random("ct-seed"))
+
+    drops_60 = []
+    drops_240_at_60 = []
+    for k in range(3000):
+        t = k / 60.0
+        drops_60.append(m_60.decide(prof, t, 80).dropped == "burst")
+        # Send the 60 pps packet plus 3 interleaved packets inside the same 16.67 ms interval.
+        drops_240_at_60.append(m_240.decide(prof, t, 80).dropped == "burst")
+        for sub in (1, 2, 3):
+            m_240.decide(prof, t + sub / 240.0, 80)
+
+    assert drops_60 == drops_240_at_60
+    rate = sum(drops_60) / len(drops_60)
+    assert 0.025 < rate < 0.085
+
+
+def test_link_trace_replay_and_wrap(tmp_path) -> None:
+    p = tmp_path / "wifi.csv"
+    p.write_text("# t_ms,delay_ms,drop\nt_ms,delay_ms,drop\n0,5.0,0\n10,25.0,1\n20,8.0,0\n")
+    tr = LinkTrace.from_file(str(p))
+    prof = LinkProfile(latency_ms=20.0, trace=tr)
+    m = LinkModel(random.Random("tr"))
+    d0 = m.decide(prof, 0.000, 80)
+    d1 = m.decide(prof, 0.012, 80)
+    d2 = m.decide(prof, 0.020, 80)
+    d_wrap = m.decide(prof, 0.032, 80)  # wraps mod 21 ms -> 11 ms -> dropped
+    assert d0.dropped is None and (d0.deliveries[0] - 0.0) * 1000 == pytest.approx(25.0)
+    assert d1.dropped == "trace"
+    assert d2.dropped is None and (d2.deliveries[0] - 0.020) * 1000 == pytest.approx(28.0)
+    assert d_wrap.dropped == "trace"
