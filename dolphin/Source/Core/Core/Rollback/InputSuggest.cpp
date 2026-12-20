@@ -123,6 +123,8 @@ struct Sender
   u32 seq = 0;
   // The start of an engine's newest sample (Sample) while it samples, for the gaps between them.
   Clock::time_point engine_sample{};
+  // Per-peer newest compressed GekkoNet Inputs message, piggybacked inside v2 'S' datagrams.
+  std::array<std::vector<u8>, 4> piggyback;
   SenderStats stats;
 };
 std::mutex s_mutex;
@@ -197,8 +199,9 @@ void OnReport(int chan, HostPadSource source, const GCPadStatus& st, Clock::time
     fmt.lie(wire.data(), x.lie_rng);
   }
   std::array<u8, DATAGRAM_SIZE> d;
+  const u32 seq_num = x.seq++;
   const std::size_t size = HEADER_SIZE + fmt.input_bytes;
-  Encode(frame, x.seq++, wire.data(), fmt.input_bytes, d.data());
+  Encode(frame, seq_num, wire.data(), fmt.input_bytes, d.data());
   // Tests (PPR_GPRB_SUGGEST_SEND=0): everything up to the send, nothing sent (the sampler's cost
   // without the traffic).
   static const bool sends = [] {
@@ -211,8 +214,23 @@ void OnReport(int chan, HostPadSource source, const GCPadStatus& st, Clock::time
   }
   else if (sends)
   {
+    const bool pb_on = PiggybackEnabled();
     for (const Peer& p : x.peers)
-      (void)x.socket->send(d.data(), size, p.ip, p.port);
+    {
+      if (pb_on && p.piggyback && p.slot >= 0 && p.slot < 4 && !x.piggyback[p.slot].empty())
+      {
+        std::array<u8, DATAGRAM_SIZE + 2 + MAX_PIGGYBACK_BYTES> buf;
+        const auto& pb = x.piggyback[p.slot];
+        const std::size_t pb_size = EncodeWithPiggyback(
+            frame, seq_num, wire.data(), fmt.input_bytes, pb.data(), pb.size(), buf.data());
+        (void)x.socket->send(buf.data(), pb_size, p.ip, p.port);
+        ++x.stats.piggybacked;
+      }
+      else
+      {
+        (void)x.socket->send(d.data(), size, p.ip, p.port);
+      }
+    }
   }
   ++x.stats.sent;
   x.known = in;
@@ -787,6 +805,48 @@ bool Decode(const u8* data, std::size_t size, std::size_t input_bytes, s32* fram
   return true;
 }
 
+std::size_t EncodeWithPiggyback(s32 frame, u32 seq, const u8* input, std::size_t input_bytes,
+                                const u8* piggyback, std::size_t piggyback_bytes, u8* out)
+{
+  Encode(frame, seq, input, input_bytes, out);
+  if (!piggyback || piggyback_bytes == 0 || piggyback_bytes > MAX_PIGGYBACK_BYTES)
+    return HEADER_SIZE + input_bytes;
+  out[1] = VERSION_PIGGYBACK;
+  const std::size_t off = HEADER_SIZE + input_bytes;
+  out[off] = static_cast<u8>(piggyback_bytes & 0xFF);
+  out[off + 1] = static_cast<u8>((piggyback_bytes >> 8) & 0xFF);
+  std::memcpy(out + off + 2, piggyback, piggyback_bytes);
+  return off + 2 + piggyback_bytes;
+}
+
+bool DecodeWithPiggyback(const u8* data, std::size_t size, s32* frame, u32* seq, const u8** input,
+                         const u8** piggyback, std::size_t* piggyback_bytes)
+{
+  *piggyback = nullptr;
+  *piggyback_bytes = 0;
+  if (size == HEADER_SIZE + INPUT_BYTES && data[0] == DATAGRAM && data[1] == VERSION)
+    return Decode(data, size, INPUT_BYTES, frame, seq, input);
+  const std::size_t base = HEADER_SIZE + INPUT_BYTES;
+  if (size <= base + 2 || data[0] != DATAGRAM || data[1] != VERSION_PIGGYBACK)
+    return false;
+  const std::size_t pb_len =
+      static_cast<std::size_t>(data[base]) | (static_cast<std::size_t>(data[base + 1]) << 8);
+  if (pb_len == 0 || pb_len > MAX_PIGGYBACK_BYTES || size != base + 2 + pb_len)
+    return false;
+  u32 f = 0, q = 0;
+  for (int i = 0; i < 4; ++i)
+  {
+    f |= static_cast<u32>(data[2 + i]) << (8 * i);
+    q |= static_cast<u32>(data[6 + i]) << (8 * i);
+  }
+  *frame = static_cast<s32>(f);
+  *seq = q;
+  *input = data + HEADER_SIZE;
+  *piggyback = data + base + 2;
+  *piggyback_bytes = pb_len;
+  return true;
+}
+
 bool Enabled()
 {
   static const bool on = [] {
@@ -794,6 +854,15 @@ bool Enabled()
     return !(e && *e == '0');
   }();
   return on;
+}
+
+bool PiggybackEnabled()
+{
+  static const bool on = [] {
+    const char* e = std::getenv("PPR_GPRB_SUGGEST_PIGGYBACK");
+    return !(e && *e == '0');
+  }();
+  return Enabled() && on;
 }
 
 bool FollowsUp(const Format& format)
@@ -855,6 +924,8 @@ void Disarm()
   s_sender.peers.clear();
   s_sender.send = nullptr;
   s_sender.has_peers = false;
+  for (auto& pb : s_sender.piggyback)
+    pb.clear();
 }
 
 void SetPeers(std::vector<Peer> peers)
@@ -894,6 +965,19 @@ void NoteLocalInput(int frame, Clock::time_point instant, const u8* input, doubl
   // The peers know this input, unless a suggestion for a later frame (a newer state) went out.
   if (x.sugg_frame <= frame)
     x.known = x.last_input;
+}
+
+void NoteGekkoInputs(int slot, const u8* data, std::size_t size)
+{
+  if (!PiggybackEnabled() || slot < 0 || slot >= 4 || !data || size == 0 ||
+      size > MAX_PIGGYBACK_BYTES)
+  {
+    return;
+  }
+  std::lock_guard lk(s_mutex);
+  if (!s_sender.armed)
+    return;
+  s_sender.piggyback[slot].assign(data, data + size);
 }
 
 SenderStats Stats()

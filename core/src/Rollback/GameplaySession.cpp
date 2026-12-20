@@ -334,6 +334,8 @@ struct PeerView
   bool gekko_bundles = false;
   // Its state says it takes input suggestions ('S', Gprb::Suggest); older builds do not.
   bool suggestions = false;
+  // Its state says it takes v2 suggestions with piggybacked GekkoNet Inputs ("sg" >= 2).
+  bool suggest_piggyback = false;
   // Its state says it takes control messages in datagrams of PeerData::SMALL_DATAGRAM ("sp",
   // bug report #574); older builds take only MAX_DATAGRAM's pieces.
   bool small_pieces = false;
@@ -484,6 +486,7 @@ struct State
   std::atomic<bool> net_run{false};
   std::mutex gekko_rx_mutex;
   std::deque<std::pair<int, std::vector<u8>>> gekko_rx;  // (sender's port, packet)
+  std::atomic<u64> suggest_piggyback_rx{0};
   std::vector<GekkoNetResult*> gekko_rx_ptrs;
   // Open GekkoBatch scopes and, per peer, the GekkoNet messages they hold (under s.mutex).
   int gekko_batch = 0;
@@ -2098,9 +2101,9 @@ void SendRaw(int slot, const std::vector<u8>& data)
 void UpdateSuggestPeers()
 {
   std::vector<Suggest::Peer> to;
-  ForEachPeer([&](int, const PeerView& p) {
+  ForEachPeer([&](int slot, const PeerView& p) {
     if (p.suggestions && !p.left && p.expected && p.ip && p.port != 0)
-      to.push_back({*p.ip, p.port});
+      to.push_back({*p.ip, p.port, slot, p.suggest_piggyback});
   });
   Suggest::SetPeers(std::move(to));
 }
@@ -2111,8 +2114,22 @@ void OnSuggestDatagram(int slot, const u8* data, std::size_t size)
   s32 frame;
   u32 seq;
   const u8* input;
-  if (!Suggest::Enabled() || !Suggest::Decode(data, size, &frame, &seq, &input))
+  const u8* pb = nullptr;
+  std::size_t pb_len = 0;
+  if (!Suggest::Enabled() ||
+      !Suggest::DecodeWithPiggyback(data, size, &frame, &seq, &input, &pb, &pb_len))
+  {
     return;
+  }
+  if (Suggest::PiggybackEnabled() && pb && pb_len > 0 && pb[0] == 1)
+  {
+    std::lock_guard lk(s.gekko_rx_mutex);
+    if (s.gekko_rx.size() < PeerData::MAX_QUEUED_GEKKO_PACKETS)
+    {
+      s.gekko_rx.emplace_back(slot, std::vector<u8>(pb, pb + pb_len));
+      s.suggest_piggyback_rx.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
   // Tests (PPR_GPRB_SUGGEST_USE=0): the peers' suggestions come and are not used (their traffic
   // without their predictions).
   static const bool use = [] {
@@ -2302,6 +2319,14 @@ void GekkoSend(GekkoNetAddress* addr, const char* data, int length)
 {
   std::lock_guard<std::recursive_timed_mutex> lk(s.mutex);
   const int slot = GekkoAddrSlot(addr);
+  // Gekko::PacketType::Inputs == 1: cache compressed real inputs so mid-frame 'S' datagrams can
+  // piggyback them with zero extra packets.
+  if (s.mode == Mode::Network && s.gekko_started && slot >= 0 && length > 0 &&
+      static_cast<u8>(data[0]) == 1)
+  {
+    Suggest::NoteGekkoInputs(slot, reinterpret_cast<const u8*>(data),
+                             static_cast<std::size_t>(length));
+  }
   if (s.gekko_batch > 0 && slot >= 0 && s.peers[slot].gekko_bundles)
   {
     const auto* msg = reinterpret_cast<const u8*>(data);
@@ -3239,9 +3264,9 @@ void SendState(bool tick = false)
     o["gb"] = picojson::value(1.0);
     // Takes control messages in small datagrams (PeerData::SMALL_DATAGRAM).
     o["sp"] = picojson::value(1.0);
-    // Takes input suggestions ('S', Gprb::Suggest).
+    // Takes input suggestions ('S', Gprb::Suggest): 2 also takes piggybacked GekkoNet Inputs.
     if (Suggest::Enabled())
-      o["sg"] = picojson::value(1.0);
+      o["sg"] = picojson::value(Suggest::PiggybackEnabled() ? 2.0 : 1.0);
     o["host"] = picojson::value(host);
     o["slot"] = picojson::value(static_cast<double>(s.local_slot));
     o["name"] = picojson::value(s.net_opts.name);
@@ -3880,10 +3905,16 @@ void HandleControl(std::string_view text, const sf::IpAddress& from, u16 from_po
     p.gekko_bundles = x->get<double>() >= 1;
   if (const auto* x = get("sp"); x && x->is<double>())
     p.small_pieces = x->get<double>() >= 1;
-  if (const auto* x = get("sg"); x && x->is<double>() && (x->get<double>() >= 1) != p.suggestions)
+  if (const auto* x = get("sg"); x && x->is<double>())
   {
-    p.suggestions = x->get<double>() >= 1;
-    UpdateSuggestPeers();
+    const bool sg = x->get<double>() >= 1;
+    const bool pb = x->get<double>() >= 2;
+    if (sg != p.suggestions || pb != p.suggest_piggyback)
+    {
+      p.suggestions = sg;
+      p.suggest_piggyback = pb;
+      UpdateSuggestPeers();
+    }
   }
   // The decider: the first peer that says it is, unless the host was configured.
   if (const auto* x = get("host"); x && x->is<bool>())
@@ -5149,6 +5180,7 @@ void ResetRunStats()
   s.last_start_log_frame = -1;
   s.next_ping_display_frame = PING_DISPLAY_INTERVAL;
   s.rollbacks = s.max_rollback = s.frames_resimulated = s.stall_polls = s.desyncs = 0;
+  s.suggest_piggyback_rx.store(0, std::memory_order_relaxed);
   s.snapshots_skipped = 0;
   s.snapshots_skipped_in_row = 0;
   s.newest_snapshot_skipped = false;
@@ -6462,7 +6494,9 @@ picojson::value SuggestStatsJson()
   o["enabled"] = picojson::value(Suggest::Enabled());
   for (const auto& [k, v] :
        {std::pair<const char*, u64>{"local_changes", tx.local_changes}, {"reports", tx.reports},
-        {"sent", tx.sent}, {"held_back", tx.held_back}, {"too_late", tx.too_late},
+        {"sent", tx.sent}, {"piggybacked", tx.piggybacked},
+        {"piggyback_rx", s.suggest_piggyback_rx.load(std::memory_order_relaxed)},
+        {"held_back", tx.held_back}, {"too_late", tx.too_late},
         {"crossings", tx.crossings}, {"follow_ups", tx.follow_ups}, {"worse", rx.worse},
         {"ignored", rx.ignored},
         {"undecoded", tx.undecoded}, {"samples", tx.samples}, {"sample_us", tx.sample_us},

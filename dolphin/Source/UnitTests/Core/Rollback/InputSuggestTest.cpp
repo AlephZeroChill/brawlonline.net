@@ -706,3 +706,49 @@ TEST(InputSuggest, DISABLED_InputSuggestBench)
               std::chrono::duration<double, std::nano>(t2 - t1).count() / N - base,
               std::chrono::duration<double, std::nano>(t3 - t2).count() / N - base, base, sink);
 }
+
+TEST(InputSuggest, PiggybackEncodeDecodeRoundTripAndValidation)
+{
+  using namespace Gprb::Suggest;
+  std::array<u8, INPUT_BYTES> in{};
+  in[2] = 0x01;
+  in[0x30] = 0x40;
+  const std::array<u8, 6> pb = {1, 0xAB, 0xCD, 0x10, 0x20, 0x30};
+  std::array<u8, DATAGRAM_SIZE + 2 + MAX_PIGGYBACK_BYTES> wire{};
+
+  // Version 2 with piggyback payload round-trips cleanly.
+  const std::size_t n =
+      EncodeWithPiggyback(1234, 56, in.data(), INPUT_BYTES, pb.data(), pb.size(), wire.data());
+  ASSERT_EQ(n, DATAGRAM_SIZE + 2 + pb.size());
+  EXPECT_EQ(wire[1], VERSION_PIGGYBACK);
+
+  s32 frame = 0;
+  u32 seq = 0;
+  const u8* dec_in = nullptr;
+  const u8* dec_pb = nullptr;
+  std::size_t dec_pb_len = 99;
+  ASSERT_TRUE(DecodeWithPiggyback(wire.data(), n, &frame, &seq, &dec_in, &dec_pb, &dec_pb_len));
+  EXPECT_EQ(frame, 1234);
+  EXPECT_EQ(seq, 56u);
+  EXPECT_EQ(std::memcmp(dec_in, in.data(), INPUT_BYTES), 0);
+  ASSERT_EQ(dec_pb_len, pb.size());
+  EXPECT_EQ(std::memcmp(dec_pb, pb.data(), pb.size()), 0);
+
+  // Version 1 (empty piggyback) still decodes via DecodeWithPiggyback with zero piggyback.
+  const std::size_t n1 =
+      EncodeWithPiggyback(77, 8, in.data(), INPUT_BYTES, nullptr, 0, wire.data());
+  ASSERT_EQ(n1, DATAGRAM_SIZE);
+  EXPECT_EQ(wire[1], VERSION);
+  ASSERT_TRUE(DecodeWithPiggyback(wire.data(), n1, &frame, &seq, &dec_in, &dec_pb, &dec_pb_len));
+  EXPECT_EQ(frame, 77);
+  EXPECT_EQ(dec_pb, nullptr);
+  EXPECT_EQ(dec_pb_len, 0u);
+
+  // Truncated / length-mismatched / zero-length v2 datagrams are rejected.
+  EncodeWithPiggyback(1234, 56, in.data(), INPUT_BYTES, pb.data(), pb.size(), wire.data());
+  EXPECT_FALSE(DecodeWithPiggyback(wire.data(), n - 1, &frame, &seq, &dec_in, &dec_pb, &dec_pb_len));
+  wire[DATAGRAM_SIZE] = 0;
+  wire[DATAGRAM_SIZE + 1] = 0;
+  EXPECT_FALSE(
+      DecodeWithPiggyback(wire.data(), DATAGRAM_SIZE + 2, &frame, &seq, &dec_in, &dec_pb, &dec_pb_len));
+}

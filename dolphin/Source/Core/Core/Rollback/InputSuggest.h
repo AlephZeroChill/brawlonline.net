@@ -53,8 +53,10 @@ constexpr std::size_t INPUT_BYTES = 0x40;
 // the session's input size).
 constexpr u8 DATAGRAM = 'S';
 constexpr u8 VERSION = 1;
+constexpr u8 VERSION_PIGGYBACK = 2;
 constexpr std::size_t HEADER_SIZE = 2 + 4 + 4;
 constexpr std::size_t DATAGRAM_SIZE = HEADER_SIZE + INPUT_BYTES;
+constexpr std::size_t MAX_PIGGYBACK_BYTES = 512;
 
 std::array<u8, DATAGRAM_SIZE> Encode(s32 frame, u32 seq, const u8* input);
 // A datagram from a peer (untrusted): false when it is not one.
@@ -64,14 +66,25 @@ bool Decode(const u8* data, std::size_t size, s32* frame, u32* seq, const u8** i
 void Encode(s32 frame, u32 seq, const u8* input, std::size_t input_bytes, u8* out);
 bool Decode(const u8* data, std::size_t size, std::size_t input_bytes, s32* frame, u32* seq,
             const u8** input);
+// Version 2: appends a length-prefixed (u16 LE) GekkoNet Inputs payload to the suggestion
+// datagram so dropped frame packets can be repaired mid-frame with zero extra packets.
+// `out` must have room for HEADER_SIZE + input_bytes + 2 + MAX_PIGGYBACK_BYTES bytes.
+std::size_t EncodeWithPiggyback(s32 frame, u32 seq, const u8* input, std::size_t input_bytes,
+                                const u8* piggyback, std::size_t piggyback_bytes, u8* out);
+bool DecodeWithPiggyback(const u8* data, std::size_t size, s32* frame, u32* seq, const u8** input,
+                         const u8** piggyback, std::size_t* piggyback_bytes);
 
 // PPR_GPRB_SUGGEST=0: no suggestions are sent, and the peers' are not used (the state says so).
 bool Enabled();
+// PPR_GPRB_SUGGEST_PIGGYBACK=0: never attach unacked GekkoNet Inputs to suggestion datagrams.
+bool PiggybackEnabled();
 
 struct Peer
 {
   sf::IpAddress ip;
   unsigned short port = 0;
+  int slot = -1;
+  bool piggyback = false;
 };
 
 // How a session's local input is made from its GameCube controller, and which changes of it go out.
@@ -117,6 +130,9 @@ void SetChannel(int chan);
 // GekkoNet took the local input of `frame`, read at `instant` (the instant its controller read
 // stands for); `field_us` is a field at the game's speed now.
 void NoteLocalInput(int frame, Clock::time_point instant, const u8* input, double field_us);
+// Cache the newest compressed GekkoNet Inputs message sent to peer `slot` (0-3) so subsequent
+// mid-frame suggestions to that peer can piggyback it inside the same UDP datagram.
+void NoteGekkoInputs(int slot, const u8* data, std::size_t size);
 
 // An engine that looks at its controllers itself (InputSuggestSource.h: core/standalone has no
 // sampler thread; EmissaryRecomp samples on its game thread, which owns them, while it waits for
@@ -213,6 +229,7 @@ struct SenderStats
   u64 local_changes = 0;  // local inputs GekkoNet took that differ from the one before (also off)
   u64 reports = 0;        // controller reports or samples while there were peers to send to
   u64 sent = 0;           // suggestions sent (each to every such peer)
+  u64 piggybacked = 0;    // of sent datagrams, those that piggybacked unacked GekkoNet Inputs
   u64 held_back = 0;      // changes not sent (all: analog over the limit; else not meaningful)
   u64 crossings = 0;      // of the sent, meaningful changes (rules cross and follow)
   u64 follow_ups = 0;     // of the sent, follow-ups after a crossing (rules follow)
